@@ -70,6 +70,12 @@ Every new chat in Cursor starts as your agent, with Brigaide's card to switch ag
 Follow <https://app.brigaide.ai/install/cursor>: one **Add to Cursor** button, one sign-in, and one
 line so every chat starts as your agent. The plugin in `cursor-plugin/` is for Cursor's Marketplace.
 
+## License
+
+`plugin/` (Claude Code) and `codex-plugin/` (Codex) are proprietary: copyright Leela Unlimited Inc.,
+used only under the [Brigaide Terms](https://app.brigaide.ai/terms). `cursor-plugin/` (Cursor) is
+MIT. Each folder's `LICENSE` file has the full text.
+
 ## Help
 
 <https://app.brigaide.ai/help>
