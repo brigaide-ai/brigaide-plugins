@@ -1,0 +1,43 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "brigaide",
+  "displayName": "Brigaide",
+  "version": "1.0.0",
+  "description": "AI employees for Antigravity: your organization's agents, each with its own instructions and lessons you teach it. Every chat starts as your agent. Start free.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Work as my Code reviewer and check my changes before I commit",
+    "Remember for everyone: we use pnpm, not npm",
+    "Make me a QA tester agent for this repo"
+  ],
+  "author": {
+    "name": "Brigaide",
+    "email": "hello@brigaide.ai",
+    "url": "https://brigaide.ai/"
+  },
+  "homepage": "https://brigaide.ai/",
+  "repository": "https://github.com/brigaide-ai/brigaide-plugins",
+  "license": "MIT",
+  "keywords": [
+    "custom instructions",
+    "AI employees",
+    "personas",
+    "team rules",
+    "shared rules",
+    "lessons",
+    "remember",
+    "agent team",
+    "AI team",
+    "subagents",
+    "agent swarm",
+    "multi-agent",
+    "GEMINI.md",
+    "AGENTS.md",
+    "code reviewer",
+    "copywriter",
+    "designer",
+    "product manager",
+    "code review",
+    "memory"
+  ]
+}

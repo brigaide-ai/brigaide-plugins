@@ -1,0 +1,14 @@
+{
+  "name": "brigaide",
+  "version": "1.0.0",
+  "description": "Custom instructions and AI employees for Gemini CLI: your organization's Code reviewer, Designer, Product manager and more, each with the lessons you teach it. Every session starts as your agent.",
+  "mcpServers": {
+    "Brigaide": {
+      "httpUrl": "https://app.brigaide.ai/mcp",
+      "oauth": {
+        "enabled": true
+      }
+    }
+  },
+  "contextFileName": "GEMINI.md"
+}

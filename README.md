@@ -3,7 +3,10 @@
 [Brigaide](https://brigaide.ai/) gives your team agents with an owner: a Designer, a Code reviewer,
 a Marketing lead. They work inside the AI tools you already use and learn from your corrections.
 
-This repository holds the add-ons that put Brigaide inside Claude Code, ChatGPT, Codex and Cursor.
+[![Brigaide in one minute: correct an agent once in Claude, and it follows the lesson in ChatGPT and Gemini](https://app.brigaide.ai/media/brigaide-demo-poster.jpg)](https://app.brigaide.ai/media/brigaide-demo.mp4)
+
+This repository holds the add-ons that put Brigaide inside Claude Code, ChatGPT, Codex, Cursor,
+Google Antigravity and Gemini CLI.
 
 ## Brigaide for Claude Code
 
@@ -70,11 +73,37 @@ Every new chat in Cursor starts as your agent, with Brigaide's card to switch ag
 Follow <https://app.brigaide.ai/install/cursor>: one **Add to Cursor** button, one sign-in, and one
 line so every chat starts as your agent. The plugin in `cursor-plugin/` is for Cursor's Marketplace.
 
+## Brigaide for Antigravity
+
+Every new chat in Google Antigravity starts as your agent. Paste this into Terminal:
+
+```bash
+agy plugin install https://github.com/brigaide-ai/brigaide-plugins
+```
+
+Then start a new chat in Antigravity and sign in to Brigaide when your browser opens. Step by step:
+<https://app.brigaide.ai/install/antigravity>. The plugin is `.antigravity-plugin/`, `mcp_config.json`
+and `rules/` at the top of this repository.
+
+## Brigaide for Gemini CLI
+
+Every new Gemini CLI session starts as your agent.
+
+```bash
+gemini extensions install https://github.com/brigaide-ai/brigaide-plugins
+```
+
+Then type `/mcp auth Brigaide` in Gemini CLI to sign in. Step by step:
+<https://app.brigaide.ai/install/gemini-cli>. The extension is `gemini-extension.json` and `GEMINI.md`
+at the top of this repository.
+
 ## License
 
 `plugin/` (Claude Code) and `codex-plugin/` (Codex) are proprietary: copyright Leela Unlimited Inc.,
 used only under the [Brigaide Terms](https://app.brigaide.ai/terms). `cursor-plugin/` (Cursor) is
-MIT. Each folder's `LICENSE` file has the full text.
+MIT, and so are the Antigravity plugin and the Gemini CLI extension at the top of the repository
+(`.antigravity-plugin/`, `mcp_config.json`, `rules/`, `assets/`, `gemini-extension.json`, `GEMINI.md`),
+whose full text is in `LICENSE-MIT`. Each folder's `LICENSE` file has the full text.
 
 ## Help
 
