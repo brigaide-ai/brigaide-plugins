@@ -67,6 +67,17 @@ const EVERYWHERE = 'everywhere'
 const COMMAND = 'brigaide'
 const OLD_COMMAND = 'team'
 const CONNECTING_GRACE_MS = 45_000 // before this, a missing connector is "connecting", not "signed out"
+// A failed check right after the chat starts, or right after it moves folder, is usually the
+// connector still settling: for this long it keeps the bar as it was (loading, or the saved
+// agents) and tries again, rather than flashing "Not connected" (2026-12-07).
+const SETTLE_MS = 15_000
+// The desktop app starts a new Code chat in a temporary folder and moves it into its project when
+// the first message is sent. That folder's own answer ("no Brigaide here") is never the true one.
+const isSpare = (root: string) => /[\\/]\.claude[\\/]spares[\\/]spare-[^\\/]+[\\/]?$/.test(root)
+const LOADING = 'Loading your agents…'
+// The saved agents usually arrive within a few hundred milliseconds: the loading line waits this
+// long first, so a folder seen before goes straight to its bar without a flash of "loading".
+const LOADING_DELAY_MS = 800
 
 const rootAtom = atom({ plugin: 'brigaide', key: 'root' } as const, null as string | null)
 const teamAtom = atom({ plugin: 'brigaide', key: 'team' } as const, null as Team | null)
@@ -263,7 +274,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.8'
+const VERSION = '0.16.9'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -335,6 +346,12 @@ async function askInChat($: EngineInterface, said: string, how: string) {
 const SIGN_IN = 'Brigaide needs you to sign in again. Type /mcp, choose “Brigaide”, then Authenticate.'
 let reconnects = 0
 let startedAt = 0 // engine clock, for the connecting grace period
+let settleUntil = 0 // engine clock: until then a failed check is "still loading", not "not connected"
+let movedSettleUntil = 0 // the same after a folder move, even for a chat that was connected
+let authProbed = false // asked once this chat whether the connector is waiting on a sign-in
+// This chat's saved defaults have been read: until then a saved team would show the folder's
+// starting agent for a moment, then flip to the person's own default (QA, 2026-12-07).
+let defaultsLoaded = false
 let startedAtMs = Date.now() // wall clock, for the trace
 let sessionId = ''
 const loadedAtMs = Date.now() // when this copy of the module was loaded (a plugin reload loads a new one)
@@ -1789,17 +1806,23 @@ async function refreshOnce($: EngineInterface, why: string) {
   const place = await read($, placeAtom)
   const own = cachedTeam(cache, root)
   if (own) await setHome($, own)
+  const spare = isSpare(root) && !begun && !place
   if ((await read($, rootAtom)) !== root) {
     // A folder this computer hasn't seen: its own Brigaide is unknown until a pass without a place.
     if (!own) await update($, homeAtom, () => null)
+    // Moving folder is a fresh start for the connector's answers too.
+    if (await read($, rootAtom)) movedSettleUntil = (await $.clock.now()) + SETTLE_MS
     currentRoot = root
     await update($, rootAtom, () => root)
-    const cached = place ? (cache[placeCacheKey(place)]?.team ?? null) : own
+    const cached = spare ? null : place ? (cache[placeCacheKey(place)]?.team ?? null) : own
     await update($, teamAtom, () => cached)
     redraw($)
-    note(`folder ${root} (${why})${cached ? `: cached team ${cached.project?.name ?? 'Global agents'}` : ''}`)
-    await refreshSkill($)
+    note(`folder ${root} (${why})${spare ? ': the app’s start folder, loading until the chat moves' : cached ? `: cached team ${cached.project?.name ?? 'Global agents'}` : ''}`)
+    if (!spare) await refreshSkill($)
   }
+  // Still in the desktop app's start folder: show "loading" until the first message moves the chat
+  // into its project. Never ask Brigaide about this folder, and never time out to "not connected".
+  if (spare) return
   // Another chat on this computer may have connected since this one started; that's enough on its own.
   if (!link) link = await storeGet<Link | null>($, linkKey(), null)
   if (!link && onLocal()) {
@@ -1810,7 +1833,25 @@ async function refreshOnce($: EngineInterface, why: string) {
   }
   if (!link && !prefix && !(await findTools($))) {
     const late = (await $.clock.now()) - startedAt > CONNECTING_GRACE_MS
-    await update($, statusAtom, () => (late ? 'not-connected' : 'connecting') as Status)
+    // Signed out is a true answer we can have at once: the engine says the connector is waiting on
+    // a sign-in without dialing it. Anything else keeps loading until the grace period ends.
+    if (!late && !authProbed && !onLocal()) {
+      authProbed = true
+      try {
+        const r = await Promise.race([$.mcp.connect('Brigaide'), new Promise<null>(res => $.clock.after(3000, () => res(null)))])
+        if (r && !r.isConnected) note(`the connector isn’t up yet: ${r.reason}`)
+        if (r && !r.isConnected && r.reason === 'auth') {
+          signInNeeded = true
+          note('the connector is waiting on a sign-in')
+          await update($, statusAtom, () => 'not-connected' as Status)
+          redraw($)
+          return
+        }
+      } catch {}
+      if (prefix || (await findTools($))) return void (again = true) // it came up meanwhile: fetch now
+    }
+    const st = late ? 'not-connected' : signInNeeded ? 'not-connected' : 'connecting'
+    await update($, statusAtom, () => st as Status)
     redraw($)
     return
   }
@@ -1852,8 +1893,11 @@ async function refreshOnce($: EngineInterface, why: string) {
     void flushFeedback($)
     buildWaiting($, t)
     note(`team ${t.project?.name ?? 'Global agents'}: ${t.agents.length} agents, ${t.handoffs?.length ?? 0} hand-off rules (${why})${updateReady(t) ? `; Brigaide ${t.plugin_version} is out, this copy is ${VERSION}` : ''}`)
-    cache[place ? placeCacheKey(place) : root] = { team: t, at: Date.now() }
-    await storeSet($, foldersKey(), trim(cache, 100))
+    // (Not the app's start folders: each name is used once, so a saved copy only crowds the cache.)
+    if (place || !isSpare(root)) {
+      cache[place ? placeCacheKey(place) : root] = { team: t, at: Date.now() }
+      await storeSet($, foldersKey(), trim(cache, 100))
+    }
     await refreshSkill($)
     void registerTeammates($, t)
   } catch (e) {
@@ -1868,10 +1912,19 @@ async function refreshOnce($: EngineInterface, why: string) {
       return
     }
     // Only Claude Code's own permission refusal means "Connect"; anything else is Brigaide or the
-    // connector being unreachable (shown as not connected, with Reconnect or Sign in).
-    await update($, statusAtom, () => (msg === 'not-connected' ? 'connecting' : msg === 'needs-connect' ? 'needs-connect' : 'error') as Status)
-    redraw($)
-    note(`team_list failed: ${msg.slice(0, 100)}`)
+    // connector being unreachable (shown as not connected, with Reconnect or Sign in). Right after
+    // the chat starts or moves folder, a failure is usually the connector settling: keep the bar as
+    // it was and try again shortly, so it never names "not connected" before that's true.
+    // (A connected chat that drops in its first seconds says so at once: that's true, not settling.)
+    const now = await $.clock.now()
+    const settling = msg !== 'needs-connect' && (now < movedSettleUntil || (now < settleUntil && (await read($, statusAtom)) !== 'connected'))
+    const next = (msg === 'not-connected' || settling ? 'connecting' : msg === 'needs-connect' ? 'needs-connect' : 'error') as Status
+    if ((await read($, statusAtom)) !== next) {
+      await update($, statusAtom, () => next)
+      redraw($)
+    }
+    if (settling) $.clock.after(2000, () => void refresh($, 'retry after settling'))
+    note(`team_list failed${settling ? ' (still settling, trying again)' : ''}: ${msg.slice(0, 100)}`)
   }
 }
 
@@ -2041,10 +2094,13 @@ let starting = false // session.start is running in this copy
 function startClocks($: EngineInterface, why: string) {
   if (clocksStarted) {
     void refresh($, why) // session.start raised again for the same copy
+    $.clock.after(LOADING_DELAY_MS + 50, () => redraw($))
     return
   }
   clocksStarted = true
   void refresh($, why)
+  // The loading line, if nothing is saved for this folder, once its short wait is over.
+  $.clock.after(LOADING_DELAY_MS + 50, () => redraw($))
   // The connector may still be starting: try again soon, then settle into a slower pace.
   for (const ms of [1000, 3000, 7000, 15000, 30000, 46000]) {
     $.clock.after(ms, () => {
@@ -2082,7 +2138,10 @@ async function startedLate($: EngineInterface, from: string): Promise<boolean> {
   if (clocksStarted || starting) return false
   try {
     if (!sessionId) sessionId = await $.session.id()
-    if (!startedAt) startedAt = await $.clock.now()
+    if (!startedAt) {
+      startedAt = await $.clock.now()
+      settleUntil = startedAt + SETTLE_MS
+    }
   } catch {
     return false // no session yet: the next event tries again
   }
@@ -2091,6 +2150,7 @@ async function startedLate($: EngineInterface, from: string): Promise<boolean> {
     await chooseServer($)
     myDefaults = await storeGet<Record<string, string>>($, 'defaults', {})
     await update($, defaultsAtom, () => myDefaults)
+    defaultsLoaded = true
     link = await storeGet<Link | null>($, linkKey(), null)
     const saved = (await storeGet<Record<string, Choice>>($, 'choices', {}))[sessionId]
     if (saved && !(await read($, choiceAtom))) await update($, choiceAtom, () => saved)
@@ -2110,7 +2170,12 @@ export const register: Register = on => {
     starting = true
     try {
     await chooseServer($)
+    defaultsLoaded = false
     startedAt = await $.clock.now()
+    settleUntil = startedAt + SETTLE_MS
+    movedSettleUntil = 0
+    authProbed = false
+    signInNeeded = false
     startedAtMs = Date.now()
     trace.length = 0
     begun = false
@@ -2128,6 +2193,8 @@ export const register: Register = on => {
     note(`session started (${e.surface ?? 'no surface yet'}) · Brigaide ${VERSION}`)
     try {
       await update($, workingAtom, () => false)
+      // A new chat knows nothing about the connector yet: never start from another chat's answer.
+      await update($, statusAtom, () => 'connecting' as Status)
     } catch {}
     try {
       const prefs = await storeGet<{ showHeard?: boolean }>($, 'prefs', {})
@@ -2166,6 +2233,7 @@ export const register: Register = on => {
       await update($, elsewhereAtom, () => null)
       await update($, defaultsAtom, () => myDefaults)
     } catch {}
+    defaultsLoaded = true
     // A resumed conversation keeps its choice.
     const saved = (await storeGet<Record<string, Choice>>($, 'choices', {}))[sessionId]
     // (Every choice is saved under its conversation, so a reload finds it there too.)
@@ -2187,7 +2255,7 @@ export const register: Register = on => {
   on('session.attach', async ($, e, next) => {
     surface = e.surface ?? surface
     note(`${e.surface} attached`)
-    if (!(await startedLate($, 'attach'))) void refresh($, 'attach')
+    if (!(await startedLate($, 'attach')) && !starting) void refresh($, 'attach')
     $.ui.invalidate('ui.render')
     return next(e)
   })
@@ -2728,8 +2796,11 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${r
     const tree = await (async () => {
     try {
       if (e.props.hasSurvey) return next(e)
-      await read($, rootAtom) // subscribes: a folder move redraws
-      const t = await read($, teamAtom)
+      const rootSeen = await read($, rootAtom) // subscribes: a folder move redraws
+      await read($, defaultsAtom) // subscribes: the saved defaults arriving redraws
+      const t0 = await read($, teamAtom)
+      // Not before this chat's own default is known, or the saved team would name the wrong agent.
+      const t = t0 && !defaultsLoaded && !(await read($, choiceAtom)) ? null : t0
       const st = await read($, statusAtom)
       const choice = await read($, choiceAtom)
       const draft = await read($, feedbackAtom)
@@ -2815,7 +2886,23 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${r
             </Box>
           )
         }
-        if (st !== 'not-connected') {
+        // Still finding out: a neutral line where the bar will be, never a guess at the answer.
+        if (st === 'connecting') {
+          // Only once this folder's saved copy has been looked at and had nothing (a saved copy
+          // that's slow to read is still coming), and after a short wait.
+          if (t0 || !rootSeen || (await $.clock.now()) - startedAt < LOADING_DELAY_MS) {
+            note('drew nothing: starting')
+            return next(e)
+          }
+          note('drew: loading')
+          return (
+            <Box flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={1}>
+              {mark}
+              <Text dimColor>{LOADING}</Text>
+            </Box>
+          )
+        }
+        if (st !== 'not-connected' && st !== 'error') {
           note(`drew nothing: no team yet (${st})`)
           return next(e)
         }
