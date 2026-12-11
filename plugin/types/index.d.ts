@@ -76,7 +76,7 @@ export type Heard = { id: string; title: string; times: number; at: number }
 
 /** The last lesson learned in this conversation, shown in the band with Undo for a couple of turns. */
 /** `learnedFor` is who it's for, in the server's words ("every agent at Acme"); a lesson for every agent has `narrow` ("Just the Designer") and stays until answered. */
-export type Learned = { id: number; agentTitle: string; rule: string; outcome: 'rule' | 'personal'; turns: number; learnedFor?: string; narrow?: string; stays?: boolean; note?: string }
+export type Learned = { id: number; agentTitle: string; rule: string; outcome: 'rule' | 'personal'; turns: number; learnedFor?: string; /** Said where the bar is narrow. */ short?: string; /** It is on more than one agent. */ wide?: boolean; /** The one press: its words, the reach it sets, what to say after. */ change?: { label: string; reach: string; done: string }; stays?: boolean; note?: string }
 
 /** A teammate a rule called for last turn who wasn't brought in; the band offers to bring them in. */
 export type Missed = { id: string; to: string; title: string; why: string }
