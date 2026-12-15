@@ -12,6 +12,8 @@ export type TeamAgent = {
   can_edit: boolean
   /** The one AI app it works in ("claude" or "chatgpt"); left out when it runs in any (docs/runs-in.md). */
   runs_in?: 'claude' | 'chatgpt'
+  /** For a ChatGPT agent: the model it asks Codex for when it weighs in here; left out for Codex's default. */
+  model?: string
   /** Reads the work for itself when asked to weigh in (a code review); the others are handed a packet. Older servers leave it out. */
   full?: boolean
 }

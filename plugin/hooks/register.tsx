@@ -164,6 +164,37 @@ const CANT_ANSWER = (a: TeamAgent) =>
       ? `${a.title} runs in ChatGPT. To have it answer here, install Codex, OpenAI’s tool for your Mac.`
       : `${a.title} runs in ChatGPT. To have it answer here, sign in to Codex, OpenAI’s tool on your Mac.`
 
+// The model an agent asks for (docs/runs-in.md, "Model"), matched to what Codex on this Mac offers.
+// Models are retired and renamed, so a name that's gone moves to its replacement or to the newest
+// of its family ("gpt-6-luna" → the newest "…-luna"; a bare "luna" means just that); with nothing
+// close, Codex's own default. The catalog is Codex's own (`codex debug models`), read once an hour.
+type CodexModel = { slug: string; visibility?: string; priority?: number; upgrade?: { model?: string } | null }
+let codexModels: { list: CodexModel[]; at: number } | null = null
+async function codexCatalog($: EngineInterface): Promise<CodexModel[]> {
+  if (codexModels && Date.now() - codexModels.at < 60 * 60_000) return codexModels.list
+  try {
+    const out = await $.process.run([codex.bin, 'debug', 'models'], { timeoutMs: 8000 })
+    const list = (JSON.parse(String(out.stdout ?? '')) as { models?: CodexModel[] }).models ?? []
+    if (out.exitCode === 0 && Array.isArray(list)) codexModels = { list: list.filter(m => typeof m?.slug === 'string'), at: Date.now() }
+  } catch {}
+  return codexModels?.list ?? []
+}
+function closestModel(want: string, list: CodexModel[]): string | null {
+  // Codex's list couldn't be read: ask for the name as it is (and fall back if Codex refuses it).
+  if (!list.length) return want
+  const by = new Map(list.map(m => [m.slug, m]))
+  let m = by.get(want)
+  for (const seen = new Set<string>(); m?.upgrade?.model && by.has(m.upgrade.model) && !seen.has(m.slug); ) {
+    seen.add(m.slug)
+    m = by.get(m.upgrade.model)
+  }
+  if (m) return m.slug
+  const family = want.split('-').pop()!
+  const same = list.filter(x => x.visibility !== 'hide' && !x.upgrade && x.slug.split('-').pop() === family).sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
+  return same[0]?.slug ?? null
+}
+const awayModels = new Map<string, string>()
+
 // The agent's instructions and the ask go to Codex on its standard input, never on the command
 // line and never to Claude: Claude wrote the ask and reads the answer, nothing else.
 const awaySkills = new Map<string, Skill>()
@@ -176,9 +207,24 @@ async function askThroughCodex($: EngineInterface, t: Team, a: TeamAgent, ask: s
   const root = (await read($, rootAtom)) ?? (await $.session.root())
   const started = Date.now()
   try {
+    // The name goes on Codex's command line: only one shaped like a model's name (never an option).
+    const asked = awayModels.get(a.id) ?? a.model
+    const want = asked && /^[a-z0-9][a-z0-9._:-]{0,63}$/.test(asked) ? asked : null
+    const model = want ? closestModel(want, await codexCatalog($)) : null
+    if (want) note(`${a.id} asks for ${want}: ${model && model !== want ? `using ${model}` : model ? 'available' : 'nothing close, using Codex’s default'}`)
     // Codex's ordinary working permissions: it can change files in this folder, with the person's own Codex settings and tools. Nothing is
     // kept in Codex's history.
-    const out = await $.process.run([codex.bin, 'exec', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-s', 'workspace-write', '-C', root, '-'], { stdin, timeoutMs: 10 * 60_000 })
+    const run = (m: string | null) => $.process.run([codex.bin, 'exec', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-s', 'workspace-write', '-C', root, ...(m ? ['-m', m] : []), '-'], { stdin, timeoutMs: 10 * 60_000 })
+    const tried = Date.now()
+    let out = await run(model)
+    // Codex refused that model (retired, or not on this plan): answer on its default rather than not at all.
+    // Only a quick refusal that names the model: Codex can change files, so a run that failed partway
+    // (a dropped connection, the time limit) is never run a second time.
+    const refused = /model[^\n]*(not (found|supported|available)|does ?n[o']t exist|unsupported|unknown|invalid)|(unknown|unsupported|invalid) model|model_not_found/i
+    if (model && out.exitCode !== 0 && !String(out.stdout ?? '').trim() && Date.now() - tried < 60_000 && refused.test(String(out.stderr ?? '').slice(-2000))) {
+      note(`Codex failed for ${a.id} on ${model} (exit ${out.exitCode}); trying its default`)
+      out = await run(null)
+    }
     const text = String(out.stdout ?? '').trim()
     if (out.exitCode === 0 && text) {
       note(`${a.id} answered through Codex in ${Math.round((Date.now() - started) / 1000)} s`)
@@ -274,7 +320,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.10'
+const VERSION = '0.16.11'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -1158,8 +1204,12 @@ async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: bo
 // and never go into the type's own prompt, which says only where it runs.
 async function registerAway($: EngineInterface, t: Team, a: TeamAgent, opts: { fetch?: boolean }) {
   if (opts.fetch !== false) try {
-    const { tidy_due: _w, runs_in: _r, ...fresh } = parse<Skill & { tidy_due?: boolean; runs_in?: string }>(await callTool($, 'agent_get', { agent: a.id, format: 'json', runs_in_aware: true })) ?? ({} as Skill)
-    if (fresh?.markdown) awaySkills.set(a.id, fresh)
+    const { tidy_due: _w, runs_in: _r, model, ...fresh } = parse<Skill & { tidy_due?: boolean; runs_in?: string; model?: string }>(await callTool($, 'agent_get', { agent: a.id, format: 'json', runs_in_aware: true })) ?? ({} as Skill)
+    if (fresh?.markdown) {
+      awaySkills.set(a.id, fresh)
+      if (model) awayModels.set(a.id, model)
+      else awayModels.delete(a.id)
+    }
   } catch {}
   const s = awaySkills.get(a.id)
   if (!s || registered.get(a.id) === `away:${s.etag}`) return
