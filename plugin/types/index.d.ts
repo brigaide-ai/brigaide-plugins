@@ -38,6 +38,29 @@ export type Handoff = {
   remind: boolean
 }
 
+/** What the bar says about the plan, as team_list sends it: the state in words, then one button. */
+export type PlanNotice = {
+  /** notice: the week before the agents pause, when everything still works. paused: they have. */
+  state: 'notice' | 'paused'
+  /** When the agents pause (notice) or until when they are kept (paused): ISO, and as written ("Dec 24"). */
+  date: string
+  day: string
+  organization: string
+  /** This person is an owner, so the button chooses a plan; otherwise it reminds `owner`. */
+  can_choose: boolean
+  owner: string | null
+  /** Whether the quiet "Later" is offered (not in the last two days, never once paused). */
+  can_hide: boolean
+  /** "Agents pause Dec 24", "Agents pause tomorrow", "Agents paused, kept until Mar 23". */
+  text: string
+  /** Where the bar is narrow: "Agents pause Dec 24", "Agents paused". */
+  narrow: string
+  /** The one button: "Choose a plan" or "Remind Dana", and the page it opens. */
+  action: { label: string; url: string }
+  /** The same in one sentence, for integrations with no button. The bar doesn't use it. */
+  line?: string
+}
+
 export type Team = {
   organization: string
   org_slug: string
@@ -58,7 +81,11 @@ export type Team = {
   /** Catalog roles this team doesn't have, and where an admin adds them. */
   missing?: { agent: string; title: string }[]
   dashboard_url?: string
-  /** An owner's first month: "Choose a plan (N days of Team left)", right after the Dashboard. */
+  /** The plan, once it needs saying: in the notice week the day the agents pause, then that they are paused. The words are the server's. Older servers leave it out. */
+  plan_notice?: PlanNotice | null
+  /** The organization's agents are paused (no plan): `agents`, `handoffs` and `agent_requests` come back empty. Older servers leave it out. */
+  paused?: boolean
+  /** An owner's free days: "Choose a plan (N days of Team left)", right after the Dashboard. */
   choose_plan?: { url: string; label: string } | null
   add_url?: string
   /** Where to create a new Brigaide; only for people who may. */

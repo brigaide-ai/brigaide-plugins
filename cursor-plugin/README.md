@@ -16,8 +16,8 @@ with Brigaide (Claude, ChatGPT, Gemini).
 ## Install
 
 1. In Cursor, press **Customize**, then **Add**, then **From Marketplace**, and install **Brigaide**.
-2. Press **Sign In** next to Brigaide under MCPs. In the browser, sign in to Brigaide or create a
-   free account, then press **Connect**.
+2. Press **Sign In** next to Brigaide under MCPs. In the browser, sign in to Brigaide or create an
+   account, then press **Connect**.
 3. Press **New Chat** and say hi.
 
 Step by step, with pictures: <https://app.brigaide.ai/install/cursor>.
