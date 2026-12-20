@@ -325,7 +325,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.16'
+const VERSION = '0.16.17'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -345,10 +345,10 @@ const olderThan = (a: string, b: string) => {
 }
 const updateReady = (t: Team | null | undefined) => !!t?.plugin_version && /^\d+\.\d+\.\d+$/.test(t.plugin_version) && olderThan(VERSION, t.plugin_version)
 
-type ToolName = 'team_list' | 'agent_get' | 'agent_star' | 'agent_default' | 'usage_record' | 'correction_suggest' | 'folder_link' | 'lesson_record' | 'lesson_undo' | 'lesson_reach' | 'feedback_send'
+type ToolName = 'team_list' | 'agent_get' | 'agent_star' | 'agent_default' | 'usage_record' | 'correction_suggest' | 'folder_link' | 'lesson_record' | 'lesson_undo' | 'lesson_reach' | 'feedback_send' | 'agent_asks'
 // The bar's own: building an agent someone asked for on the website, in the background.
 type BuildTool = 'agent_build_start' | 'agent_build_failed' | 'agent_create'
-const QUIET: ToolName[] = ['team_list', 'agent_get', 'agent_star', 'agent_default', 'usage_record', 'folder_link', 'lesson_record', 'lesson_undo', 'lesson_reach', 'feedback_send']
+const QUIET: ToolName[] = ['team_list', 'agent_get', 'agent_star', 'agent_default', 'usage_record', 'folder_link', 'lesson_record', 'lesson_undo', 'lesson_reach', 'feedback_send', 'agent_asks']
 // The engine names the tools mcp__plugin_brigaide_Brigaide__team_list (this plugin's connector;
 // mcp__plugin_brigaide_brigaide__ before it was renamed to read well in the connectors list),
 // or mcp__brigaide__team_list when the person added the connector themselves. Only those two: a
@@ -1813,6 +1813,43 @@ function takeTidy($: EngineInterface, id: string): Promise<void> {
 }
 const tidySection = (id: string) => (tidyAsk && tidyAsk.id === id && Date.now() - tidyAsk.at < TIDY_ASK_MS ? tidyAsk.text : null)
 
+// Onboarding inside the conversation (the server's asks.ts): what the agent doesn't know yet about
+// the organization. The server says questions are due on agent_get (asks_due); as a turn starts,
+// this session takes them on (the bar's own agent_asks, which counts as a try for each, so each
+// backs off on its own) and they go into the agent's instructions for the session. A saved answer
+// (goals_set, lesson_record, skill_save) names what it answered and brings the next ones.
+type AskItem = { key: string; text: string }
+const ASKS_HELD_MS = 12 * 60 * 60_000
+let asksDue: string | null = null // the agent id questions are due for
+let asksHeld: { id: string; how: string; items: AskItem[]; at: number } | null = null
+let asksFetching: Promise<void> | null = null
+function takeAsks($: EngineInterface, id: string): Promise<void> {
+  if (asksFetching) return asksFetching
+  asksDue = null
+  asksFetching = (async () => {
+    try {
+      const s = parse<{ how?: string; items?: AskItem[] }>(await callTool($, 'agent_asks', { agent: id }))
+      if (s?.how && s.items?.length) {
+        asksHeld = { id, how: s.how, items: s.items, at: Date.now() }
+        note(`handed ${s.items.length} question${s.items.length === 1 ? '' : 's'} for ${id}: ${s.items.map(a => a.key).join(', ')}`)
+      }
+    } catch {}
+    asksFetching = null
+  })()
+  return asksFetching
+}
+const asksSection = (id: string) => (asksHeld && asksHeld.id === id && asksHeld.items.length && Date.now() - asksHeld.at < ASKS_HELD_MS ? `${asksHeld.how}\n\n${asksHeld.items.map((a, i) => `${i + 1}. ${a.text}`).join('\n')}` : null)
+/** A saving tool's answer: drop what it answered, add the questions it brought. */
+function asksAnswered(raw: string) {
+  if (!asksHeld) return
+  const r = parse<{ asks_answered?: string[]; asks_next?: AskItem[] }>(raw)
+  if (!r?.asks_answered?.length) return
+  const gone = new Set(r.asks_answered)
+  const next = (r.asks_next ?? []).filter(a => !asksHeld!.items.some(x => x.key === a.key))
+  asksHeld = { ...asksHeld, items: [...asksHeld.items.filter(a => !gone.has(a.key)), ...next] }
+  note(`answered: ${r.asks_answered.join(', ')}`)
+}
+
 async function refreshSkill($: EngineInterface, force = false) {
   const team = await read($, teamAtom)
   const id = activeId(team, await read($, choiceAtom))
@@ -1829,7 +1866,7 @@ async function refreshSkill($: EngineInterface, force = false) {
   }
   if (!force && have?.id === id && Date.now() - skillFetchedAt < 60_000) return
   try {
-    const got = parse<Skill & { tidy_due?: boolean; runs_in?: string }>(await callTool($, 'agent_get', { agent: id, format: 'json', runs_in_aware: true }))
+    const got = parse<Skill & { tidy_due?: boolean; asks_due?: boolean; runs_in?: string }>(await callTool($, 'agent_get', { agent: id, format: 'json', runs_in_aware: true }))
     if (!got?.markdown) return
     // Set to work in another app since this machine last saw it: stop working as it, now.
     if (got.runs_in && got.runs_in !== 'any' && got.runs_in !== 'claude') {
@@ -1840,12 +1877,13 @@ async function refreshSkill($: EngineInterface, force = false) {
     }
     knownAway.delete(id)
     // Whether a tidy is waiting, and where it runs, aren't part of the skill: they're never cached.
-    const { tidy_due: due, runs_in: _runs, ...s } = got
+    const { tidy_due: due, asks_due: asking, runs_in: _runs, ...s } = got
     tidyDue = due ? id : tidyDue === id ? null : tidyDue
+    asksDue = asking ? id : asksDue === id ? null : asksDue
     skillFetchedAt = Date.now()
     note(`skill ${s.id} version ${s.rev}`)
     const now = await read($, skillAtom)
-    if (now?.etag !== s.etag || now?.id !== s.id) await update($, skillAtom, () => s)
+    if (now?.etag !== s.etag || now?.id !== s.id || now?.context !== s.context) await update($, skillAtom, () => s)
     const skills = await storeGet<Record<string, Skill>>($, 'skills', {})
     delete skills[id]
     skills[id] = s
@@ -2401,9 +2439,22 @@ export const register: Register = on => {
         }
         return result
       }
+      // Goals or the description saved: the agent's instructions carry them from the next message,
+      // and the question that asked for them is done.
+      if (/__goals_set$/.test(e.tool)) {
+        const result = await next(e)
+        try {
+          if (!result.isError && !('deny' in result && result.deny)) {
+            asksAnswered(String((result as { text?: unknown }).text ?? ''))
+            void refreshSkill($, true)
+          }
+        } catch {}
+        return result
+      }
       if (/__(lesson_(record|reach)|skill_save)$/.test(e.tool) && /brigaide/.test(e.tool)) {
         const result = await next(e)
         try {
+          asksAnswered(String((result as { text?: unknown }).text ?? ''))
           const r = lessonResult(String((result as { text?: unknown }).text ?? ''))
           if (r?.lesson_id && r.outcome !== 'repeat') await update($, learnedAtom, () => learnedFrom(r))
           if (r) note(`learned (${r.outcome}${r.reach && r.reach !== 'agent' ? `, ${r.reach}` : ''}) for ${r.agent_title}: ${r.rule.slice(0, 60)}`)
@@ -2669,6 +2720,9 @@ export const register: Register = on => {
     // joins this turn if the server answers in time, else the next.
     if (!(e as { agentId?: string }).agentId && tidyDue === s.id && !tidySection(s.id)) await Promise.race([takeTidy($, s.id), new Promise<void>(r => $.clock.after(1500, () => r()))])
     const tidy = (e as { agentId?: string }).agentId ? null : tidySection(s.id)
+    // Questions are due and this is the person's own turn: take them on, unless some are held already.
+    if (!(e as { agentId?: string }).agentId && asksDue === s.id && !asksSection(s.id)) await Promise.race([takeAsks($, s.id), new Promise<void>(r => $.clock.after(1500, () => r()))])
+    const asks = (e as { agentId?: string }).agentId ? null : asksSection(s.id)
     const org = t?.organization ?? 'your organization'
     const where = t?.project ? `${t.project.name} (${org})` : org
     const body = s.markdown.replace(/^---\n[\s\S]*?\n---\n/, '').replace(/^# .+\n+/, '').trim()
@@ -2684,7 +2738,7 @@ For this conversation you are ${s.title}, an agent in ${t?.project ? `${t.projec
 
 Your instructions (version ${s.rev}, kept by ${org}):
 
-${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${roster ? `\n\n${roster}` : ''}${rules ? `\n\n${rules}` : ''}${forRequest ? `\n\n${forRequest}` : ''}\n\n${learningSection(s.id)}${tidy ? `\n\n${tidy}` : ''}`,
+${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s.context ? `\n\n${s.context}` : ''}${roster ? `\n\n${roster}` : ''}${rules ? `\n\n${rules}` : ''}${forRequest ? `\n\n${forRequest}` : ''}\n\n${learningSection(s.id)}${asks ? `\n\n${asks}` : ''}${tidy ? `\n\n${tidy}` : ''}`,
         },
       ],
     }

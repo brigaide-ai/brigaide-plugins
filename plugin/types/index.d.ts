@@ -98,7 +98,7 @@ export type Team = {
 }
 
 /** An agent's merged skill, as agent_get (format json) returns it. */
-export type Skill = { id: string; title: string; summary: string; rev: number; etag: string; markdown: string }
+export type Skill = { id: string; title: string; summary: string; rev: number; etag: string; markdown: string; /** The organization's goals and description, as agents read them. */ context?: string }
 
 /** A teammate this conversation heard from: brought in as a sub-agent and answered. */
 export type Heard = { id: string; title: string; times: number; at: number }
