@@ -325,7 +325,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.17'
+const VERSION = '0.16.18'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -345,10 +345,10 @@ const olderThan = (a: string, b: string) => {
 }
 const updateReady = (t: Team | null | undefined) => !!t?.plugin_version && /^\d+\.\d+\.\d+$/.test(t.plugin_version) && olderThan(VERSION, t.plugin_version)
 
-type ToolName = 'team_list' | 'agent_get' | 'agent_star' | 'agent_default' | 'usage_record' | 'correction_suggest' | 'folder_link' | 'lesson_record' | 'lesson_undo' | 'lesson_reach' | 'feedback_send' | 'agent_asks'
+type ToolName = 'team_list' | 'agent_get' | 'agent_star' | 'agent_default' | 'usage_record' | 'correction_suggest' | 'folder_link' | 'lesson_record' | 'lesson_undo' | 'lesson_reach' | 'feedback_send' | 'agent_asks' | 'agent_lacked'
 // The bar's own: building an agent someone asked for on the website, in the background.
 type BuildTool = 'agent_build_start' | 'agent_build_failed' | 'agent_create'
-const QUIET: ToolName[] = ['team_list', 'agent_get', 'agent_star', 'agent_default', 'usage_record', 'folder_link', 'lesson_record', 'lesson_undo', 'lesson_reach', 'feedback_send', 'agent_asks']
+const QUIET: ToolName[] = ['team_list', 'agent_get', 'agent_star', 'agent_default', 'usage_record', 'folder_link', 'lesson_record', 'lesson_undo', 'lesson_reach', 'feedback_send', 'agent_asks', 'agent_lacked']
 // The engine names the tools mcp__plugin_brigaide_Brigaide__team_list (this plugin's connector;
 // mcp__plugin_brigaide_brigaide__ before it was renamed to read well in the connectors list),
 // or mcp__brigaide__team_list when the person added the connector themselves. Only those two: a
@@ -1175,6 +1175,15 @@ function teammateFor(t: Team | null, type: string): TeamAgent | null {
   return own.find(a => a.scope === 'project') ?? own[0] ?? null
 }
 
+// Onboarding inside the conversation, for an agent asked to weigh in (the server's needs.ts): the
+// first thing it doesn't know about the organization and may still say so about. The line goes in
+// its instructions when the server says it is due; being asked to weigh in counts as the try
+// (agent_lacked), after which the server stops saying it until the question's wait is over.
+type Lack = { need: string; line: string }
+const lacking = new Map<string, Lack>()
+// The same words as the server's RELAY_NOTE, for the conversation's own agent.
+const RELAY_NOTE = 'When an agent weighing in ends its part with a line starting “Lacked:”, don’t show that line. Instead end your reply with one sentence in your own voice: “Your <Agent> used <what it used> because it doesn’t have <what it lacked> yet. <One short question, or for long material: Paste it and I’ll save it for your <Agent>.>” That is this reply’s one question: your own waits for a later reply. When the person answers, save it for that agent with the agent id and need the line named (lesson_record with need for a sentence; skill_save with need for pasted material).'
+
 async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: boolean } = {}) {
   const skills = await storeGet<Record<string, Skill>>($, 'skills', {})
   let changed = false
@@ -1190,8 +1199,11 @@ async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: bo
     let s = skills[a.id]
     if (opts.fetch !== false) try {
       // (Whether a tidy is waiting isn't part of the skill: it's never cached.)
-      const { tidy_due: _waiting, runs_in: _runs, ...fresh } = parse<Skill & { tidy_due?: boolean; runs_in?: string }>(await callTool($, 'agent_get', { agent: a.id, format: 'json', runs_in_aware: true })) ?? ({} as Skill)
+      const { tidy_due: _waiting, runs_in: _runs, asks_due: _asks, lacks: lack, ...fresh } = parse<Skill & { tidy_due?: boolean; runs_in?: string; asks_due?: boolean; lacks?: Lack }>(await callTool($, 'agent_get', { agent: a.id, format: 'json', runs_in_aware: true })) ?? ({} as Skill)
       if (fresh?.markdown) {
+        // What it would say it lacks is never cached: it is due or not as of this fetch.
+        if (lack?.need && lack.line) lacking.set(a.id, lack)
+        else lacking.delete(a.id)
         if (s?.etag !== fresh.etag) changed = true
         s = fresh
         skills[a.id] = fresh
@@ -1202,7 +1214,9 @@ async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: bo
     // What a registration depends on besides the skill: whether this agent reads the work for
     // itself, and whether the person chose lighter hand-offs.
     const full = readsForItself(t, a.id)
-    const key = `${s?.etag}${full ? ':full' : ''}${t.lighter ? ':lighter' : ''}`
+    // (From the cache nothing is known about what it lacks, so the line waits for the fetch.)
+    const lack = opts.fetch === false ? undefined : lacking.get(a.id)
+    const key = `${s?.etag}${full ? ':full' : ''}${t.lighter ? ':lighter' : ''}${lack ? `:lacks-${lack.need}` : ''}`
     if (!s || registered.get(a.id) === key) continue
     const body = s.markdown.replace(/^---\n[\s\S]*?\n---\n/, '').replace(/^# .+\n+/, '').trim()
     try {
@@ -1211,7 +1225,7 @@ async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: bo
         ...(preload.length ? { skills: preload } : {}),
         name: subName(a.id),
         description: `${a.title} in ${t.project?.name ?? t.organization}'s Brigaide. ${a.summary}${rule ? ` Ask to weigh in when ${rule.when}, ${rule.stage}.` : ''}`,
-        prompt: `You are ${a.title} in ${t.project?.name ?? t.organization}'s Brigaide (${t.organization}). Another agent asked you to weigh in. ${full ? 'Read the work for yourself: the ask says where to look and what worries them, not everything there is to find.' : 'The ask is your packet: work from what it gives you, don’t re-read what it already quotes or sums up, and open a file only where it leaves a question you need answered. If it gives you too little to do the job well, say what’s missing instead of guessing.'} Do what you were asked, following your instructions below, and report back briefly: what you checked, what you found, and what you changed or recommend.\n\n${body}`,
+        prompt: `You are ${a.title} in ${t.project?.name ?? t.organization}'s Brigaide (${t.organization}). Another agent asked you to weigh in. ${full ? 'Read the work for yourself: the ask says where to look and what worries them, not everything there is to find.' : 'The ask is your packet: work from what it gives you, don’t re-read what it already quotes or sums up, and open a file only where it leaves a question you need answered. If it gives you too little to do the job well, say what’s missing instead of guessing.'} Do what you were asked, following your instructions below, and report back briefly: what you checked, what you found, and what you changed or recommend.\n\n${body}${lack ? `\n\n${lack.line}` : ''}`,
         // Lighter hand-offs, the person's own choice: a faster model for agents handed a packet.
         ...(t.lighter && !full ? { model: LIGHTER_MODEL } : {}),
       })
@@ -1287,7 +1301,9 @@ ${lines.join('\n')}
 
 ${packetText(t, rules)}${t?.lighter ? `\n\n${lighterText(t, rules)}` : ''}
 
-Act on what another agent finds, and say in one line who weighed in and what came of it. Skip a hand-off only when it clearly doesn’t apply. You can ask any agent listed to weigh in the same way when their view would help.`
+Act on what another agent finds, and say in one line who weighed in and what came of it. Skip a hand-off only when it clearly doesn’t apply. You can ask any agent listed to weigh in the same way when their view would help.
+
+${RELAY_NOTE}`
 }
 
 // Another agent starts with nothing: left to itself it opens every file you already read. So the
@@ -2540,6 +2556,16 @@ export const register: Register = on => {
                 return was ? list.map(h => (h.id === mate.id ? { ...h, times: h.times + 1, at } : h)) : [...list, { id: mate.id, title: mate.title, times: 1, at }]
               })
               note(`heard from ${mate.title}`)
+            }
+            // It ran with what it lacks in its instructions (ours, not the folder's own agent of the same
+            // name): that is the try. Then it is registered again without the line.
+            const lack = lacking.get(mate.id)
+            if (lack && !answered && String(input.subagent_type ?? '').startsWith('brigaide:') && !('deny' in result && result.deny) && !result.isError && registered.get(mate.id)?.endsWith(`:lacks-${lack.need}`)) {
+              lacking.delete(mate.id)
+              void callTool($, 'agent_lacked', { agent: mate.id, need: lack.need }).then(async () => {
+                const now = await read($, teamAtom)
+                if (now) await registerTeammates($, now)
+              }).catch(() => {})
             }
             return result
           }
