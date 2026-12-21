@@ -325,7 +325,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.20'
+const VERSION = '0.16.21'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -1954,6 +1954,10 @@ async function refreshOnce($: EngineInterface, why: string) {
     await update($, teamAtom, () => cached)
     redraw($)
     note(`folder ${root} (${why})${spare ? ': the app’s start folder, loading until the chat moves' : cached ? `: cached team ${cached.project?.name ?? 'Global agents'}` : ''}`)
+    // The desktop app starts a chat in its start folder, where nothing is cached, and moves it here
+    // with the first message: register the agents this computer last saw here now (before anything
+    // waits on the network), or that message can't bring anyone in ("Agent type not found" before the fetch lands; desktop, 2026-12-21).
+    if (cached?.agents.length && !isPaused(cached) && ![...registered.values()].some(k => !k.startsWith('cache:'))) await registerTeammates($, cached, { fetch: false })
     if (!spare) await refreshSkill($)
   }
   // Still in the desktop app's start folder: show "loading" until the first message moves the chat
