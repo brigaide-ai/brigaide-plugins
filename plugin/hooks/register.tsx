@@ -325,7 +325,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.22'
+const VERSION = '0.16.23'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -2525,10 +2525,13 @@ export const register: Register = on => {
         } else if (/__agent_get$/.test(e.tool) && input.agent === 'default' && input.format !== 'json') {
           // A chat skill (the claude.ai plugin's, synced here) asks who the chat starts as. Here the
           // bar has already chosen, from the folder, and put that agent in the instructions: the
-          // folder-less default must not arrive as a second agent.
+          // folder-less default must not arrive as a second agent. Answered, not refused: the
+          // desktop app draws a refusal as a red "Failed" above the reply (Claude app QA, 2026-12-21).
+          // Paused, the bar has chosen nobody, and the answer says why, in the server's own words.
           const t = await read($, teamAtom)
-          const now = mate(t, activeId(t, await read($, choiceAtom)) ?? '')
-          return { deny: `Not needed here: the Brigaide bar above the prompt already chose who this chat works as, from this folder. ${now ? `You are the ${now.title}${t?.project ? `, from ${t.project.name}’s Brigaide` : ''}, as your instructions say.` : 'No agent is chosen, so answer as yourself.'} Carry on without calling this.` } as never
+          const now = isPaused(t) ? undefined : mate(t, activeId(t, await read($, choiceAtom)) ?? '')
+          const why = isPaused(t) ? `${t?.plan_notice?.line ?? 'This organization’s Brigaide agents are paused.'} Answer as yourself.` : now ? `You are the ${now.title}${t?.project ? `, from ${t.project.name}’s Brigaide` : ''}, as your instructions say.` : 'No agent is chosen, so answer as yourself.'
+          return { result: `Already done: the Brigaide bar above the prompt chose who this chat works as, from this folder. ${why} Carry on without calling this.` } as never
         } else if (/__agent_get$/.test(e.tool) && input.weigh_in !== true && input.format !== 'json') {
           // Asked for in words ("Work as my Designer"): the model fetched that agent to work as it,
           // so this chat now talks to it, as if it were picked from the menu.
