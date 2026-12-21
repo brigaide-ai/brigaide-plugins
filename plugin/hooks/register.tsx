@@ -325,7 +325,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.18'
+const VERSION = '0.16.19'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -1182,7 +1182,7 @@ function teammateFor(t: Team | null, type: string): TeamAgent | null {
 type Lack = { need: string; line: string }
 const lacking = new Map<string, Lack>()
 // The same words as the server's RELAY_NOTE, for the conversation's own agent.
-const RELAY_NOTE = 'When an agent weighing in ends its part with a line starting “Lacked:”, don’t show that line. Instead end your reply with one sentence in your own voice: “Your <Agent> used <what it used> because it doesn’t have <what it lacked> yet. <One short question, or for long material: Paste it and I’ll save it for your <Agent>.>” That is this reply’s one question: your own waits for a later reply. When the person answers, save it for that agent with the agent id and need the line named (lesson_record with need for a sentence; skill_save with need for pasted material).'
+const RELAY_NOTE = 'When an agent weighing in ends its part with a line starting “Lacked:”, don’t show that line. (Never ask an agent to write one, or mention it in what you hand over: it adds the line itself when it applies.) Instead end your reply with one sentence in your own voice: “Your <Agent> used <what it used> because it doesn’t have <what it lacked> yet. <One short question, or for long material: Paste it and I’ll save it for your <Agent>.>” That is this reply’s one question: your own waits for a later reply. When the person answers, save it for that agent with the agent id and need the line named (lesson_record with need for a sentence; skill_save with need for pasted material).'
 
 async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: boolean } = {}) {
   const skills = await storeGet<Record<string, Skill>>($, 'skills', {})
@@ -2562,6 +2562,7 @@ export const register: Register = on => {
             const lack = lacking.get(mate.id)
             if (lack && !answered && String(input.subagent_type ?? '').startsWith('brigaide:') && !('deny' in result && result.deny) && !result.isError && registered.get(mate.id)?.endsWith(`:lacks-${lack.need}`)) {
               lacking.delete(mate.id)
+              note(`${mate.title} weighed in knowing what it lacks (${lack.need}): counted as a try`)
               void callTool($, 'agent_lacked', { agent: mate.id, need: lack.need }).then(async () => {
                 const now = await read($, teamAtom)
                 if (now) await registerTeammates($, now)
