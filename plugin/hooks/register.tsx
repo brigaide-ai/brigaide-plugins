@@ -325,7 +325,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.21'
+const VERSION = '0.16.22'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -1492,6 +1492,8 @@ let reminded = new Set<string>()
 const askedAbout = new Map<string, string>()
 // The person's latest request, so the system prompt can name the rules it calls for.
 let lastRequest = ''
+// Whether this turn's prompt came from a person (prompt.submit): another agent's report isn't a request.
+let fromPerson = true
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 
 // A rule's words, found in what the person asked: whole words or phrases, any case.
@@ -1540,7 +1542,7 @@ async function judgeRequest($: EngineInterface, t: Team, text: string, activeId:
 
 // The rules for the person's latest request: the check's answer when it's in, else the words.
 function requestRules(t: Team | null, activeId: string | null): { rule: Handoff; why: string }[] {
-  if (!t || !lastRequest) return []
+  if (!t || !lastRequest || !fromPerson) return []
   // The check's answer, or its words if it failed (judgeRequest sets that). While it's still
   // running, nothing: a slow check is common (median 1.6 s), and the words alone are too blunt to
   // name other agents on most messages ("pricing" isn't a call for the CEO). Claude still has every
@@ -2674,11 +2676,18 @@ export const register: Register = on => {
 
   // The first message of a new conversation is often when it moves into the project. Catch up
   // before it goes (never holding it more than 2.5 seconds), so the right agent applies.
+  const NOT_A_PERSON = new Set(['task-notification', 'peer', 'observer', 'observer-activity', 'auto-continuation'])
   on('prompt.submit', async ($, e, next) => {
     // Our own reminders, and other plugins' prompts, go straight through.
     if (e.origin?.kind === 'plugin') return next(e)
     begun = true
-    if (e.text) {
+    // A turn a person didn't start (another agent reporting back, a background task's notice) isn't a
+    // request to check against the hand-offs: its words named agents, and the bar then said they
+    // "hasn't weighed in" right after one had (desktop, 2026-12-21).
+    const byPerson = !NOT_A_PERSON.has(String(e.origin?.kind ?? ''))
+    fromPerson = byPerson
+    if (!byPerson) note(`a turn nobody typed (${e.origin?.kind}): not checked against the hand-offs`)
+    if (e.text && byPerson) {
       turn.prompts.push(e.text)
       lastRequest = e.text
       const t0 = await read($, teamAtom)
