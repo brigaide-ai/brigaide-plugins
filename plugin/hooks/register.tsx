@@ -48,6 +48,7 @@ const UNLINK = '__unlink'
 let pickFor: 'chat' | 'folder' | 'change' = 'chat'
 const NEW_BRIGAIDE = '__new'
 const DEFAULT = '__default'
+const START_NONE = '__start_none'
 const SEPARATOR = '__separator'
 const DIVIDER = '__divider'
 // Every list of agents to pick from is A–Z by name (docs/integrations.md), the same as the server's byName.
@@ -81,6 +82,8 @@ const LOADING_DELAY_MS = 800
 
 const rootAtom = atom({ plugin: 'brigaide', key: 'root' } as const, null as string | null)
 const teamAtom = atom({ plugin: 'brigaide', key: 'team' } as const, null as Team | null)
+// Flips when a menu action (not an agent) is picked: see restValue where the menu is drawn.
+const menuRestAtom = atom({ plugin: 'brigaide', key: 'menuRest' } as const, false)
 const choiceAtom = atom({ plugin: 'brigaide', key: 'choice' } as const, null as Choice | null)
 const skillAtom = atom({ plugin: 'brigaide', key: 'skill' } as const, null as Skill | null)
 const statusAtom = atom({ plugin: 'brigaide', key: 'status' } as const, 'connecting' as Status)
@@ -325,7 +328,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.23'
+const VERSION = '0.16.25'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -345,10 +348,10 @@ const olderThan = (a: string, b: string) => {
 }
 const updateReady = (t: Team | null | undefined) => !!t?.plugin_version && /^\d+\.\d+\.\d+$/.test(t.plugin_version) && olderThan(VERSION, t.plugin_version)
 
-type ToolName = 'team_list' | 'agent_get' | 'agent_star' | 'agent_default' | 'usage_record' | 'correction_suggest' | 'folder_link' | 'lesson_record' | 'lesson_undo' | 'lesson_reach' | 'feedback_send' | 'agent_asks' | 'agent_lacked'
+type ToolName = 'team_list' | 'agent_get' | 'agent_star' | 'agent_default' | 'usage_record' | 'correction_suggest' | 'folder_link' | 'lesson_record' | 'lesson_replace' | 'lesson_undo' | 'lesson_reach' | 'feedback_send' | 'agent_asks' | 'agent_lacked'
 // The bar's own: building an agent someone asked for on the website, in the background.
 type BuildTool = 'agent_build_start' | 'agent_build_failed' | 'agent_create'
-const QUIET: ToolName[] = ['team_list', 'agent_get', 'agent_star', 'agent_default', 'usage_record', 'folder_link', 'lesson_record', 'lesson_undo', 'lesson_reach', 'feedback_send', 'agent_asks', 'agent_lacked']
+const QUIET: ToolName[] = ['team_list', 'agent_get', 'agent_star', 'agent_default', 'usage_record', 'folder_link', 'lesson_record', 'lesson_replace', 'lesson_undo', 'lesson_reach', 'feedback_send', 'agent_asks', 'agent_lacked']
 // The engine names the tools mcp__plugin_brigaide_Brigaide__team_list (this plugin's connector;
 // mcp__plugin_brigaide_brigaide__ before it was renamed to read well in the connectors list),
 // or mcp__brigaide__team_list when the person added the connector themselves. Only those two: a
@@ -1681,13 +1684,23 @@ function placeKey(team: Team | null, root: string | null = currentRoot): string 
   if (team.project) return `${team.org_slug}/${team.project.slug}`
   return root ? `${team.org_slug}:${root}` : null
 }
+// Read again before each change: another open chat may have saved its own since, and "No agent" for a
+// folder with no Brigaide is kept nowhere else.
+const savedDefaults = async ($: EngineInterface) => ({ ...(await storeGet<Record<string, string>>($, 'defaults', myDefaults)) })
+// Counts changes made here, so a team answer asked for before one is asked for again, not kept.
+let defaultsChanged = 0
 async function setDefault($: EngineInterface, id: string | null) {
   const key = placeKey(await read($, teamAtom))
   if (!key) return
   await pinCurrent($)
-  const next = { ...myDefaults }
-  if (id === null) delete next[key]
-  else next[key] = id
+  const here = await read($, teamAtom)
+  defaultsChanged++
+  const next = await savedDefaults($)
+  // Clearing is a choice to start with no agent (the Brigaide's own default still starts). The server
+  // keeps that for a Brigaide; a folder with none keeps it here, as '' ("No agent").
+  if (id === null && here?.project) delete next[key]
+  else next[key] = id ?? ''
+  if (id === null) await dropPick($, key)
   myDefaults = next
   await update($, defaultsAtom, () => next)
   await storeSet($, 'defaults', next)
@@ -1696,6 +1709,21 @@ async function setDefault($: EngineInterface, id: string | null) {
   // computers agree. A folder with no project keeps it on this computer only.
   const t = await read($, teamAtom)
   if (t?.project && id !== '') await pushDefault($, key, t.project.slug, id)
+}
+
+// The team this bar holds, and its saved copies, still carry the pick from before the person stopped it.
+async function dropPick($: EngineInterface, key: string) {
+  const without = (t: Team): Team => ({ ...t, starts_with: null })
+  const now = await read($, teamAtom)
+  if (now?.starts_with && placeKey(now) === key) await update($, teamAtom, () => without(now))
+  const cache = await storeGet<FolderCache>($, foldersKey(), {})
+  let changed = false
+  for (const [at, saved] of Object.entries(cache)) {
+    if (!saved.team?.starts_with || placeKey(saved.team, at) !== key) continue
+    cache[at] = { ...saved, team: without(saved.team) }
+    changed = true
+  }
+  if (changed) await storeSet($, foldersKey(), cache)
 }
 
 // Choices made here that the server hasn't confirmed yet (key → agent, or null for "cleared"). While
@@ -1710,6 +1738,7 @@ async function pushDefault($: EngineInterface, key: string, project: string, id:
     note(`couldn't save the default on the server yet: ${(err as Error).message.slice(0, 80)}`)
     return false
   }
+  defaultsChanged++
   const now = await storeGet<Record<string, string | null>>($, 'defaultsWaiting', {})
   if (now[key] === id) {
     delete now[key]
@@ -1727,6 +1756,7 @@ async function adoptServerDefault($: EngineInterface, t: Team) {
   const server = t.my_default ?? undefined
   // A choice made here that hasn't reached the server: send it again, and keep it meanwhile.
   const waiting = await storeGet<Record<string, string | null>>($, 'defaultsWaiting', {})
+  if (waiting[key] === null) t.starts_with = null // stopped here, and the server's pick doesn't know yet
   if (key in waiting) return void (await pushDefault($, key, t.project.slug, waiting[key] ?? null))
   // The first time this computer meets a server that keeps defaults: a default chosen here before
   // (older bands kept it only on this computer) goes up, instead of being wiped by the server's "none".
@@ -1737,7 +1767,7 @@ async function adoptServerDefault($: EngineInterface, t: Team) {
   }
   if (myDefaults[key] === server) return
   await pinCurrent($)
-  const next = { ...myDefaults }
+  const next = await savedDefaults($)
   if (server) next[key] = server
   else delete next[key]
   myDefaults = next
@@ -1784,9 +1814,11 @@ function startedAs(team: Team | null): string | null {
   return hit && !knownAway.has(hit.id) && !elsewhere(hit) ? hit.id : null
 }
 
+// Never an agent that works in another app: not as a choice, a default, or where a chat starts.
+const worksHere = (team: Team | null, id: string | null | undefined) => !!id && !knownAway.has(id) && !!team?.agents.some(a => a.id === id && !elsewhere(a))
+
 function activeId(team: Team | null, choice: Choice | null): string | null {
-  // Never an agent that works in another app: not as a choice, a default, or where a chat starts.
-  const here = (id: string) => !knownAway.has(id) && !!team?.agents.some(a => a.id === id && !elsewhere(a))
+  const here = (id: string) => worksHere(team, id)
   // A pinned agent that has since left the team gives way to the default; a pick the person made doesn't.
   if (choice && !(choice.pinned && choice.id && team && !here(choice.id))) {
     if (!choice.id || knownAway.has(choice.id)) return null
@@ -1801,7 +1833,19 @@ function activeId(team: Team | null, choice: Choice | null): string | null {
   if (mine === '') return null
   if (mine && here(mine)) return mine
   const d = team?.project?.default_agent
-  return d && here(d) ? d : null
+  if (d && here(d)) return d
+  return pickedStart(team)
+}
+
+// Nobody set a default here: the agent the server picks, so a chat never starts with none unless the
+// person chose that (starts_with; ensureStartAgent in the server's service.ts). Null where a default
+// decides, where the folder's settings run its own agent, and where the person said no agent.
+function pickedStart(team: Team | null): string | null {
+  if (!team?.starts_with || mainAgent) return null
+  const key = placeKey(team)
+  const mine = key ? myDefaults[key] : undefined
+  if (mine === '' || worksHere(team, mine) || worksHere(team, team.project?.default_agent)) return null
+  return worksHere(team, team.starts_with) ? team.starts_with : null
 }
 
 let skillFetchedAt = 0
@@ -1951,6 +1995,10 @@ async function refreshOnce($: EngineInterface, why: string) {
     // Moving folder is a fresh start for the connector's answers too.
     if (await read($, rootAtom)) movedSettleUntil = (await $.clock.now()) + SETTLE_MS
     currentRoot = root
+    // The folder's own agent comes before the server's pick: known before its team shows. A chat under
+    // way that moves to another folder keeps the one it began with.
+    const from = await read($, rootAtom)
+    if (!begun || !from || isSpare(from)) await readMainAgent($)
     await update($, rootAtom, () => root)
     const cached = spare ? null : place ? (cache[placeCacheKey(place)]?.team ?? null) : own
     await update($, teamAtom, () => cached)
@@ -2000,6 +2048,7 @@ async function refreshOnce($: EngineInterface, why: string) {
   try {
     const folder = await describeFolder($, root)
     await scanSkills($, root)
+    const asOf = defaultsChanged
     const t = parse<Team>(await callTool($, 'team_list', { folder, ...(place ? { project: place } : {}), skills: skillsToReport(await read($, teamAtom)), runs_in_aware: true }))
     if (!t?.agents) throw new Error('the connector sent an unexpected answer')
     // Paused: there are no agents here, whatever else the answer carries.
@@ -2015,6 +2064,7 @@ async function refreshOnce($: EngineInterface, why: string) {
       planLater = later
     }
     if ((await read($, rootAtom)) !== root) return // moved again meanwhile; the next pass handles it
+    if (defaultsChanged !== asOf) return void (again = true) // answered from before a default changed here: ask again
     if ((await read($, placeAtom)) !== place) return // switched Brigaide meanwhile; the next pass handles it
     if (!place) await setHome($, t)
     const before = await read($, teamAtom)
@@ -2050,8 +2100,10 @@ async function refreshOnce($: EngineInterface, why: string) {
     note(`team ${t.project?.name ?? 'Global agents'}: ${t.agents.length} agents, ${t.handoffs?.length ?? 0} hand-off rules (${why})${updateReady(t) ? `; Brigaide ${t.plugin_version} is out, this copy is ${VERSION}` : ''}`)
     // (Not the app's start folders: each name is used once, so a saved copy only crowds the cache.)
     if (place || !isSpare(root)) {
-      cache[place ? placeCacheKey(place) : root] = { team: t, at: Date.now() }
-      await storeSet($, foldersKey(), trim(cache, 100))
+      const latest = await storeGet<FolderCache>($, foldersKey(), {}) // other folders' copies may have changed meanwhile
+      delete latest[place ? placeCacheKey(place) : root]
+      latest[place ? placeCacheKey(place) : root] = { team: t, at: Date.now() }
+      await storeSet($, foldersKey(), trim(latest, 100))
     }
     await refreshSkill($)
     void registerTeammates($, t)
@@ -2120,7 +2172,7 @@ async function usePlace($: EngineInterface, slug: string | null, opts: { quiet?:
   const standIn = (): Team | null => {
     if (!slug || !was) return null
     const name = was.projects.find(p => p.slug === slug)?.name
-    return { ...was, project: slug === EVERYWHERE ? null : { slug, name: name ?? slug, default_agent: null, shows_everywhere: true, linked_by: 'named' }, agents: was.agents.filter(a => a.scope === 'everywhere'), handoffs: [], missing: [] }
+    return { ...was, project: slug === EVERYWHERE ? null : { slug, name: name ?? slug, default_agent: null, shows_everywhere: true, linked_by: 'named' }, starts_with: null, agents: was.agents.filter(a => a.scope === 'everywhere'), handoffs: [], missing: [] }
   }
   const next = cached ?? standIn()
   if (next) await update($, teamAtom, () => next)
@@ -2473,7 +2525,7 @@ export const register: Register = on => {
         } catch {}
         return result
       }
-      if (/__(lesson_(record|reach)|skill_save)$/.test(e.tool) && /brigaide/.test(e.tool)) {
+      if (/__(lesson_(record|replace|reach)|skill_save)$/.test(e.tool) && /brigaide/.test(e.tool)) {
         const result = await next(e)
         try {
           asksAnswered(String((result as { text?: unknown }).text ?? ''))
@@ -2883,19 +2935,21 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
       return { text: `${where} Talking to ${current?.title ?? mainAgent?.title ?? 'Claude (no agent)'}.\n\n${list || '(no agents yet)'}\n\nSwitch with /brigaide <name>, or /brigaide off to talk to ${mainAgent?.title ?? 'plain Claude'}. /brigaide default starts new chats here with the current agent.${t.projects.length ? ' /brigaide use <brigaide> brings another Brigaide’s agents into this chat, and /brigaide back returns.' : ''} Manage your Brigaide at ${t.manage_url}${updateReady(t) ? `\n\nA newer Brigaide is ready. On ${PLUGINS_PAGE}: ${UPDATE_STEPS}` : ''}` }
     }
     if (verb === 'default') {
-      if (tail.toLowerCase() === 'clear' || tail.toLowerCase() === 'off') {
-        await setDefault($, null)
-        return { text: t.project ? `New chats in ${t.project.name}’s Brigaide will start with its default again.` : 'Your default agent is cleared.' }
-      }
       // Borrowing another Brigaide: a default belongs to a Brigaide, so name it; "Everywhere" in a
       // linked folder has no default new chats here would read.
       const using = await read($, placeAtom)
       if (using && !t.project) return { text: 'New chats in this folder start with its own Brigaide, so set your default there: /brigaide back, then /brigaide default.' }
+      if (tail.toLowerCase() === 'clear' || tail.toLowerCase() === 'off') {
+        await setDefault($, null)
+        const its = worksHere(t, t.project?.default_agent) ? mate(t, t.project!.default_agent!) : undefined
+        const own = mainAgent?.title ?? 'no agent'
+        return { text: `New chats${t.project ? ` in ${t.project.name}’s Brigaide` : ' in this folder'} will start with ${its ? `${its.title}, its default` : own}.` }
+      }
       const target = tail ? findAgent(t.agents, tail) : current
       if (!target) return { text: tail ? `There’s no agent called “${tail}” here.` : 'Pick an agent first, or say which: /brigaide default reviewer.' }
       if (elsewhere(target)) return { text: ELSEWHERE_SAID(target) }
       await setDefault($, target.id)
-      return { text: t.project ? `New chats in ${t.project.name}’s Brigaide will start with ${target.title}.` : `New chats will start with ${target.title}.` }
+      return { text: t.project ? `New chats in ${t.project.name}’s Brigaide will start with ${target.title}.` : `New chats in this folder will start with ${target.title}.` }
     }
     if (verb === 'heard') {
       const want = tail.toLowerCase()
@@ -2961,7 +3015,7 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
       } else if (FILE_TOOLS.has(p.tool) && SKILL_FILE.test(String((p.input as { file_path?: unknown } | null)?.file_path ?? ''))) {
         const skill = String((p.input as { file_path?: unknown }).file_path).match(SKILL_FILE)![1]
         line = `Skill saved: ${skill}. Brigaide tells your Brigaide’s agents about it; one that names it will use it.`
-      } else if (/__(lesson_(record|reach)|skill_save)$/.test(p.tool) && /brigaide/.test(p.tool)) {
+      } else if (/__(lesson_(record|replace|reach)|skill_save)$/.test(p.tool) && /brigaide/.test(p.tool)) {
         const r = lessonResult(p.result)
         if (r) {
           line =
@@ -3189,7 +3243,7 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
       const awayNow = await read($, elsewhereAtom)
       const key = placeKey(t)
       const isMine = !!current && !!key && defaults[key] === current.id
-      const projectDefault = t.project?.default_agent ? t.agents.find(a => a.id === t.project!.default_agent) : null
+      const projectDefault = worksHere(t, t.project?.default_agent) ? t.agents.find(a => a.id === t.project!.default_agent) : null
       const projectDefaultTitle = projectDefault?.title ?? 'no agent'
       const narrow = (e.props.bodyColumns ?? 120) < 90
       const heardText = heardLine(heard, id, narrow)
@@ -3251,6 +3305,8 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
         ...(current && !(using && !t.project)
           ? [{ value: DEFAULT, label: isMine ? `Stop using ${current.title} as my default` : `Set ${current.title} as my default agent` }]
           : []),
+        // On No agent where nobody set a default, new chats would still start with the server's pick: the way to stop that.
+        ...(!current && !(using && !t.project) && pickedStart(t) ? [{ value: START_NONE, label: 'Start new chats with no agent' }] : []),
         ...requests.filter(r => r.build !== 'building').map(r => ({ value: `${BUILD}${r.id}`, label: `Build the ${r.title}` })),
         { value: ADD_AGENT, label: 'Add a new agent' },
         { value: HELP, label: 'Get help' },
@@ -3269,7 +3325,14 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
             : brigaides.map(b => ({ value: `${USE}${b.slug}`, label: brigaideName(b.slug, b.name, b.organization) }))),
         { value: CANCEL, label: 'Cancel' },
       ]
-      const pick = (value: string) => {
+      // The terminal's menu keeps showing what was picked until its value changes, so after an action it
+      // read "Talking to none" or "Talking to Stop using CEO…" (QA, 2026-12-23). Each action flips the
+      // resting item between two spellings of the same value, which puts the menu back on who answers.
+      const resting = current?.id ?? OFF
+      const restValue = (await read($, menuRestAtom)) ? `${resting}~` : resting
+      const pick = (picked: string) => {
+        const value = picked.replace(/~$/, '')
+        if (value !== OFF && !t.agents.some(a => a.id === value)) void update($, menuRestAtom, flipped => !flipped)
         if (value.startsWith(SEPARATOR) || value === DIVIDER) return redraw($)
         if (value.startsWith(LINK)) return void update($, pickingAtom, () => false).then(() => linkThisFolder($, value.slice(LINK.length)))
         if (value === KEEP && t.project) return void keepForFolder($, t.project.slug)
@@ -3288,13 +3351,14 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
           return void setDefault($, isMine ? null : current.id).then(() =>
             $.ui.toast(
               !isMine
-                ? `${current.title} is now your default agent${place ? ` in ${place}’s Brigaide` : ''}. New chats will start with ${current.title}.`
+                ? `${current.title} is now your default agent${place ? ` in ${place}’s Brigaide` : ''}. New chats${place ? '' : ' in this folder'} will start with ${current.title}.`
                 : projectDefault?.id === current.id
                   ? `${current.title} is the default for ${place ? `${place}’s Brigaide` : 'this Brigaide'}, so new chats there still start with ${current.title}.`
-                  : `${current.title} is no longer your default. New chats${place ? ` in ${place}’s Brigaide` : ''} will start ${projectDefault ? `with ${projectDefault.title}` : 'without an agent'}.`,
+                  : `${current.title} is no longer your default. New chats${place ? ` in ${place}’s Brigaide` : ' in this folder'} will start with ${projectDefault?.title ?? mainAgent?.title ?? 'no agent'}.`,
             ),
           )
         }
+        if (value === START_NONE) return void setDefault($, null).then(() => $.ui.toast(`New chats${place ? ` in ${place}’s Brigaide` : ' in this folder'} will start with no agent.`))
         if (value === DASHBOARD) return void openPage($, t.dashboard_url ?? t.manage_url.replace(/\/p\/[^/]+$/, ''), 'Dashboard')
         if (value === CHOOSE_PLAN && t.choose_plan) return void openPage($, t.choose_plan.url, 'Plan page')
         if (value === ADD_AGENT) return void openPage($, t.add_url ?? t.manage_url, 'Add agents')
@@ -3633,7 +3697,7 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
             picking ? (
               <Select key="agent-menu" label={pickFor === 'chat' ? 'Just for this chat' : pickFor === 'change' && t.project?.change_folder === 'everyone' ? 'For everyone who opens this repository' : 'For this folder'} options={pickMenu} value={SEPARATOR} onSelect={pick} autoFocus />
             ) : (
-              <Select key="agent-menu" options={menu} value={current?.id ?? OFF} onSelect={pick} />
+              <Select key="agent-menu" options={menu.map(o => (o.value === resting ? { ...o, value: restValue } : o))} value={restValue} onSelect={pick} />
             )
           ) : null}
           {Select ? null : (

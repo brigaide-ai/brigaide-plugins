@@ -69,6 +69,8 @@ export type Team = {
   project: { slug: string; name: string; default_agent: string | null; shows_everywhere: boolean; linked_by: string; change_folder?: 'mine' | 'everyone' } | null
   /** This person's own choice of who new conversations here start with (null: the project's default). Older servers leave it out. */
   my_default?: string | null
+  /** Who a new conversation here starts as: a default, or the server's pick when nobody set one (null: they chose no agent, or none works here). Older servers leave it out. */
+  starts_with?: string | null
   /** Every Brigaide (projects): for the bar always (to link a folder, or use another in one chat); for others only when the folder isn’t linked. */
   /** For someone in several organizations, the Brigaides of the others follow, each with its organization's name and a slug that carries it ("acme/portal"). */
   projects: { slug: string; name: string; organization?: string }[]
@@ -133,6 +135,8 @@ declare module 'claude-code' {
       team: Team | null
       /** The person's choice in this conversation; null until they choose (the project's default applies). */
       choice: Choice | null
+      /** Which of two spellings of the resting value the agent menu has, flipped by each action picked in it. */
+      menuRest: boolean
       skill: Skill | null
       status: Status
       /** Teammates last turn's rules called for who weren't brought in. */
