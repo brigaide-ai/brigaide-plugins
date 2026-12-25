@@ -120,9 +120,10 @@ const orgOf = (t: Team, p: { organization?: string }) => p.organization ?? (t.or
 const APPS: Record<string, string> = { claude: 'Claude', chatgpt: 'ChatGPT', gemini: 'Gemini' }
 const appOf = (a: TeamAgent) => APPS[a.runs_in ?? ''] ?? 'another app'
 const elsewhere = (a: TeamAgent | null | undefined) => !!a?.runs_in && a.runs_in !== 'claude'
-// The words in the address are the ones the person would type there.
+// The words in the address are the ones the person would type there. ChatGPT is told to use the plugin:
+// without that it play-acted the agent (server/src/first-words.ts, tested 2026-12-24).
 // Gemini takes no words in its address: the button opens it, and the person asks there.
-const openUrl = (a: TeamAgent) => (a.runs_in === 'gemini' ? 'https://gemini.google.com/app' : `https://chatgpt.com/?q=${encodeURIComponent(`Work as my ${a.title}`)}`)
+const openUrl = (a: TeamAgent) => (a.runs_in === 'gemini' ? 'https://gemini.google.com/app' : `https://chatgpt.com/?q=${encodeURIComponent(`Hi Brigaide. Use the Brigaide plugin and work as my ${a.title}`)}`)
 // Asked to weigh in, a ChatGPT agent can still answer here: through Codex, OpenAI's command-line
 // tool, when it's installed and signed in on this computer. The band finds that out by itself (no
 // setup); without it the agent is only listed, and the reason is said in words.
@@ -328,7 +329,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.25'
+const VERSION = '0.16.26'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -397,7 +398,8 @@ async function askInChat($: EngineInterface, said: string, how: string) {
     () => remove(),
   )
 }
-const SIGN_IN = 'Brigaide needs you to sign in again. Type /mcp, choose “Brigaide”, then Authenticate.'
+// True for someone who just installed and for someone whose sign-in ended: the bar can’t tell them apart.
+const SIGN_IN = 'To sign in to Brigaide, type /mcp, choose “Brigaide”, then Authenticate.'
 let reconnects = 0
 let startedAt = 0 // engine clock, for the connecting grace period
 let settleUntil = 0 // engine clock: until then a failed check is "still loading", not "not connected"
