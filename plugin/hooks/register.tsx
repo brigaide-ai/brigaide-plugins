@@ -46,6 +46,13 @@ const CHANGE_FOLDER = '__changefolder'
 const UNLINK = '__unlink'
 // What the Brigaide list in the agent menu is for: this chat only, or the folder for good.
 let pickFor: 'chat' | 'folder' | 'change' = 'chat'
+// The terminal gives the bar the keyboard when its menu is opened, and a pick doesn't give it back
+// (a press on a "Switch to" name never takes it): what was typed next was lost and Enter opened the
+// menu again, until Esc (onboarding walk, 2026-12-25, Claude Code 2.1.358). So for a moment after a
+// pick the menu is drawn as plain words, the same ones; with the menu gone the keyboard goes back to
+// the prompt, and it stays there when the menu returns.
+const MENU_LETS_GO_MS = 400
+let menuLetGo: { label: string | null } | null = null
 const NEW_BRIGAIDE = '__new'
 const DEFAULT = '__default'
 const START_NONE = '__start_none'
@@ -61,6 +68,7 @@ const FEEDBACK = '__feedback'
 const BUILD = '__build:'
 // Another Brigaide, for this chat only (docs/band.md, "Another Brigaide in one chat").
 const USE_OTHER = '__use'
+const MENU_STAYS = [USE_OTHER, LINK_PICK, CHANGE_FOLDER, FEEDBACK] // these open a list or a field in the bar, which needs the keyboard
 const USE = '__use:'
 const BACK = '__back'
 const CANCEL = '__cancel'
@@ -329,7 +337,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.26'
+const VERSION = '0.16.27'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -3334,6 +3342,16 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
       const restValue = (await read($, menuRestAtom)) ? `${resting}~` : resting
       const pick = (picked: string) => {
         const value = picked.replace(/~$/, '')
+        if (e.surface === 'terminal' && !MENU_STAYS.includes(value)) {
+          // The agent picked shows at once, as the menu itself would; after an action, who answers.
+          const letGo = { label: menu.find(o => o.value === value && (value === OFF || t.agents.some(a => a.id === value)))?.label ?? null }
+          menuLetGo = letGo
+          redraw($)
+          $.clock.after(MENU_LETS_GO_MS, () => {
+            if (menuLetGo === letGo) menuLetGo = null
+            redraw($)
+          })
+        }
         if (value !== OFF && !t.agents.some(a => a.id === value)) void update($, menuRestAtom, flipped => !flipped)
         if (value.startsWith(SEPARATOR) || value === DIVIDER) return redraw($)
         if (value.startsWith(LINK)) return void update($, pickingAtom, () => false).then(() => linkThisFolder($, value.slice(LINK.length)))
@@ -3365,7 +3383,12 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
         if (value === CHOOSE_PLAN && t.choose_plan) return void openPage($, t.choose_plan.url, 'Plan page')
         if (value === ADD_AGENT) return void openPage($, t.add_url ?? t.manage_url, 'Add agents')
         if (value === HELP) return void openPage($, `${SERVER}/help`, 'Help')
-        if (value === FEEDBACK) return openFeedback()
+        if (value === FEEDBACK) {
+          openFeedback()
+          // The keyboard is still on the menu just used: put it in the field, so the note can be typed.
+          if (e.surface === 'terminal') void $.ui.focus({ requestId: e.requestId, key: 'fb-text' }).then(r => r.deny && note(`feedback field not focused: ${r.deny}`), () => {})
+          return
+        }
         if (value.startsWith(BUILD)) return void buildRequested($, value.slice(BUILD.length))
         void switchTo($, value === OFF ? null : value)
       }
@@ -3689,14 +3712,22 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
         }
         slot = calm
       }
+      const letGo = menuLetGo
+      // In the terminal every piece is one row tall, and the open menu is many: centred against it,
+      // the label sat halfway down the list, the mark below that and "Switch to" between (onboarding
+      // walk, 2026-12-25). Kept to the top, the row holds one line and the list drops under its name.
+      // The apps centre: a button there is taller than a line of text.
+      const rowAlign = e.surface === 'terminal' ? 'flex-start' : 'center'
       const line1 = (
-        <Box key="line1" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap={0}>
+        <Box key="line1" flexDirection="row" flexWrap="wrap" alignItems={rowAlign} columnGap={1} rowGap={0}>
           {placeLabel ? <Text key="place" dimColor>{`${placeLabel} ·`}</Text> : null}
           {/* Our own words, not the menu's label: a desktop sets a menu's label apart with a wide
               gap, so "·  Talking to" read as a stray dot. Now one gap everywhere. */}
           {!(Select && picking) ? <Text key="talking" dimColor>Talking to</Text> : null}
           {Select ? (
-            picking ? (
+            letGo ? (
+              [<Text key="agent-menu-rest">{letGo.label ?? menu.find(o => o.value === resting)?.label ?? ''}</Text>, <Text key="agent-menu-rest-mark" dimColor>▾</Text>]
+            ) : picking ? (
               <Select key="agent-menu" label={pickFor === 'chat' ? 'Just for this chat' : pickFor === 'change' && t.project?.change_folder === 'everyone' ? 'For everyone who opens this repository' : 'For this folder'} options={pickMenu} value={SEPARATOR} onSelect={pick} autoFocus />
             ) : (
               <Select key="agent-menu" options={menu.map(o => (o.value === resting ? { ...o, value: restValue } : o))} value={restValue} onSelect={pick} />
@@ -3713,7 +3744,7 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
         </Box>
       )
       return withFeedback(
-        <Box flexDirection="row" flexWrap="nowrap" alignItems={lines2.length ? 'flex-start' : 'center'} columnGap={1}>
+        <Box flexDirection="row" flexWrap="nowrap" alignItems={lines2.length ? 'flex-start' : rowAlign} columnGap={1}>
           {mark}
           {lines2.length ? (
             <Box key="lines" flexDirection="column" rowGap={e.surface === 'terminal' ? 0 : 'xs'}>
