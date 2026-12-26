@@ -337,7 +337,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.16.27'
+const VERSION = '0.17.0'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -367,6 +367,7 @@ const QUIET: ToolName[] = ['team_list', 'agent_get', 'agent_star', 'agent_defaul
 // Brigaide connector added on claude.ai also shows up under an id-like name, and while ours is
 // reconnecting (a server restart) the band used to grab that one instead. Its tools aren't in the
 // allow rules, so every timer call was refused and the band asked for permission it had.
+const OURS = 'Your team connector: listing, reading, starring, recording use, linking this folder, learning from feedback, or adding an agent you asked for.'
 const OWN_PREFIXES = ['mcp__plugin_brigaide_Brigaide__', 'mcp__plugin_brigaide_brigaide__', 'mcp__brigaide__']
 
 // ---- Module memory (resets on reload; everything durable is in $.store) --------------------
@@ -406,7 +407,8 @@ async function askInChat($: EngineInterface, said: string, how: string) {
     () => remove(),
   )
 }
-// True for someone who just installed and for someone whose sign-in ended: the bar can’t tell them apart.
+// Where the bar can't draw a button that opens this computer's browser. True for someone who just installed
+// and for someone whose sign-in ended: the bar can’t tell them apart.
 const SIGN_IN = 'To sign in to Brigaide, type /mcp, choose “Brigaide”, then Authenticate.'
 let reconnects = 0
 let startedAt = 0 // engine clock, for the connecting grace period
@@ -509,7 +511,8 @@ async function findTools($: EngineInterface): Promise<string | null> {
   // On a developer's own server the plugin's connector still points at production: never use it there.
   if (onLocal()) return (prefix = null)
   try {
-    const names = new Set((await $.tool.list()).map(t => t.name))
+    // (The tools the bar hands over itself are not a connector: `handed`.)
+    const names = new Set((await $.tool.list()).map(t => t.name).filter(n => !handed.has(n)))
     // This plugin's own connector first. A company's Brigaide plugin from claude.ai (which syncs into
     // Claude Code) brings the same connector under its own name, and Claude Code keeps only one of
     // the two, so the band uses that one when it's the one left.
@@ -530,7 +533,14 @@ async function findTools($: EngineInterface): Promise<string | null> {
 // then on its quiet calls go straight to Brigaide's API, which runs the connector's own tools. It
 // never asks people to change settings, and never writes in the chat for them. Installs whose
 // connector calls are already allowed keep working through the connector until they connect.
-type Link = { client_id: string; access: string; refresh: string; expires_at: number }
+//
+// Someone with no connector signed in gets both from the same press (2026-12-25): the sign-in then
+// covers the agents' tools too, and the bar hands those to Claude Code itself ("The agents' tools"
+// below), so nobody has to find /mcp. `scope` is what the server granted; a sign-in saved by a bar
+// from before this has none, and its next renewal says.
+type Link = { client_id: string; access: string; refresh: string; expires_at: number; scope?: string }
+const FOR_BOTH = 'band team'
+const coversAgents = () => link?.scope === FOR_BOTH
 const doneUrl = () => `${SERVER}/band/done`
 // Brigaide's own client for the bar: the only one the server lets use /band/done.
 const CLIENT_ID = 'brigaide-band'
@@ -550,36 +560,44 @@ async function pairCode(state: string): Promise<string> {
 // The band's own codes, in words for people (never "needs-connect" in a toast).
 function plainError(err: unknown): string {
   const m = (err as Error)?.message ?? ''
-  if (m === 'needs-connect') return 'Connect Brigaide first: press Connect in the bar above the prompt.'
-  if (m === 'not-connected') return 'Brigaide isn’t connected yet. Type /mcp, choose “Brigaide”, and sign in.'
+  if (m === 'needs-connect') return 'Press Sign in, above the prompt, then try again.'
+  if (m === 'not-connected') return 'You’re not signed in to Brigaide yet. Press Sign in, above the prompt, or type /brigaide sign-in.'
   return m
 }
 
 async function saveLink($: EngineInterface, next: Link | null) {
   link = next
   await storeSet($, linkKey(), next)
+  if (!next) stopHanding($)
 }
 
 // A fresh access token: another session on this computer may have refreshed it already.
 async function renewLink($: EngineInterface): Promise<boolean> {
   const stored = await storeGet<Link | null>($, linkKey(), null)
-  if (!stored) return void (link = null), false
+  if (!stored) return void (link = null), stopHanding($), false
   if (stored.access !== link?.access && stored.expires_at > Date.now() + 60_000) return void (link = stored), true
   const res = await $.http.fetch(`${SERVER}/oauth/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: stored.refresh, client_id: stored.client_id }),
   })
-  const t = jsonOf<{ access_token?: string; refresh_token?: string; expires_in?: number }>(res)
+  const t = jsonOf<{ access_token?: string; refresh_token?: string; expires_in?: number; scope?: string }>(res)
   if (res.ok && t?.access_token && t.refresh_token) {
-    await saveLink($, { client_id: stored.client_id, access: t.access_token, refresh: t.refresh_token, expires_at: Date.now() + (t.expires_in ?? 3600) * 1000 })
+    // Another chat may have signed in again meanwhile: that newer sign-in stands.
+    const now = await storeGet<Link | null>($, linkKey(), null)
+    if (now && now.refresh !== stored.refresh) return void (link = now), true
+    await saveLink($, { client_id: stored.client_id, access: t.access_token, refresh: t.refresh_token, expires_at: Date.now() + (t.expires_in ?? 3600) * 1000, ...(t.scope ? { scope: t.scope } : {}) })
     return true
   }
   // Refused (disconnected on the website, or expired): connect again. A server that's down isn't
   // that, and neither is "too many sessions" (that one request is refused; the sign-in lives on).
   if ((res.status === 400 || res.status === 401) && !/Too many sessions/i.test(String(res.text ?? ''))) {
-    note('the band’s own sign-in ended; it needs Connect again')
+    // Another chat may have signed in again while this one was asking: that sign-in stands.
+    const now = await storeGet<Link | null>($, linkKey(), null)
+    if (now && now.refresh !== stored.refresh) return void (link = now), true
+    note('the band’s own sign-in ended; it needs Sign in again')
     await saveLink($, null)
+    if (!prefix) signInNeeded = true
     return false
   }
   throw new Error(`Brigaide didn’t answer (${res.status})`)
@@ -602,22 +620,35 @@ async function viaServer($: EngineInterface, name: ToolName | BuildTool, args: R
 // Connect: open the Connect page, then wait for the code the page leaves for us (ten minutes).
 // One wait at a time: `waiting` is taken before anything is awaited, and each timer stops itself.
 let waiting: { cancel: () => void } | null = null
+let redeemed = false // signed in, fetching the agents
 async function stopConnecting($: EngineInterface, which: { cancel: () => void } | null = waiting) {
   which?.cancel()
   if (waiting === which) {
     waiting = null
+    signInPage = null
     await update($, connectingAtom, () => null)
     redraw($)
   }
+}
+// The page a sign-in is waiting on, and whether this computer couldn't open it (then the bar shows the link).
+let signInPage: { url: string; stuck: boolean } | null = null
+async function openSignIn($: EngineInterface) {
+  const at = signInPage
+  if (!at) return
+  at.stuck = !(await opens($, at.url))
+  redraw($)
 }
 async function connectBand($: EngineInterface): Promise<string | null> {
   if (waiting) return read($, connectingAtom)
   let me: { cancel: () => void } = { cancel: () => {} }
   waiting = me
+  // Only where the agents have no tools because the connector waits on a sign-in: otherwise the bar
+  // asks for its own alone.
+  const both = !onLocal() && !(await findTools($)) && (await connectorWaits($))
   try {
     const verifier = randomString(32)
     const state = randomString(24)
-    const params = new URLSearchParams({ response_type: 'code', client_id: CLIENT_ID, redirect_uri: doneUrl(), code_challenge: await pkce(verifier), code_challenge_method: 'S256', state, scope: 'team' })
+    const params = new URLSearchParams({ response_type: 'code', client_id: CLIENT_ID, redirect_uri: doneUrl(), code_challenge: await pkce(verifier), code_challenge_method: 'S256', state, scope: both ? FOR_BOTH : 'team' })
     const pair = await pairCode(state)
     const started = Date.now()
     let held: string | null = null // a code collected but not yet redeemed (a dropped exchange is retried)
@@ -629,7 +660,7 @@ async function connectBand($: EngineInterface): Promise<string | null> {
         try {
           if (Date.now() - started > 10 * 60_000) {
             await stopConnecting($, me)
-            $.ui.toast('Connect timed out. Press Connect to try again.')
+            $.ui.toast('Sign-in timed out. Press Sign in to try again.')
             return
           }
           if (!held) {
@@ -637,7 +668,7 @@ async function connectBand($: EngineInterface): Promise<string | null> {
             const got = jsonOf<{ code?: string; error?: string }>(res)
             if (got?.error && res.ok) {
               await stopConnecting($, me)
-              $.ui.toast('Not connected. Press Connect when you’re ready.')
+              $.ui.toast('Sign-in canceled. Press Sign in when you’re ready.')
               return
             }
             if (!got?.code) return // not yet, or the server is restarting: keep waiting
@@ -648,14 +679,32 @@ async function connectBand($: EngineInterface): Promise<string | null> {
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ grant_type: 'authorization_code', code: held, client_id: CLIENT_ID, redirect_uri: doneUrl(), code_verifier: verifier }),
           })
-          const t = jsonOf<{ access_token?: string; refresh_token?: string; expires_in?: number }>(tok)
+          const t = jsonOf<{ access_token?: string; refresh_token?: string; expires_in?: number; scope?: string }>(tok)
           if (tok.status >= 500 || (!tok.ok && !t)) return // the server didn't answer properly: try the same code again
-          await stopConnecting($, me)
-          if (!tok.ok || !t?.access_token || !t.refresh_token) return void $.ui.toast('Couldn’t finish connecting. Press Connect to try again.')
-          await saveLink($, { client_id: CLIENT_ID, access: t.access_token, refresh: t.refresh_token, expires_at: Date.now() + (t.expires_in ?? 3600) * 1000 })
-          note('the band signed in on its own')
-          $.ui.toast('Connected. Your agents stay up to date here now.')
-          await refresh($, 'connected')
+          if (!tok.ok || !t?.access_token || !t.refresh_token) {
+            await stopConnecting($, me)
+            $.ui.toast('Couldn’t finish signing in. Press Sign in to try again.')
+            return
+          }
+          me.cancel() // redeemed: never again. The bar keeps its line until the agents are here.
+          redeemed = true
+          const was = await storeGet<Link | null>($, linkKey(), null)
+          await saveLink($, { client_id: CLIENT_ID, access: t.access_token, refresh: t.refresh_token, expires_at: Date.now() + (t.expires_in ?? 3600) * 1000, ...(t.scope ? { scope: t.scope } : {}) })
+          note(`signed in from the bar (${t.scope ?? 'scope not said'})`)
+          upgrade = false
+          // This sign-in replaces the bar's earlier one: that one ends, now that this one is saved.
+          if (was?.refresh) void $.http.fetch(`${SERVER}/oauth/revoke`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `token=${encodeURIComponent(was.refresh)}` }).catch(() => {})
+          try {
+            await refresh($, 'signed in')
+          } finally {
+            redeemed = false
+            await stopConnecting($, me)
+          }
+          const team = await read($, teamAtom)
+          const mine = activeId(team, await read($, choiceAtom))
+          const who = team?.agents.find(a => a.id === mine)
+          // "your CEO" suits a role; an agent someone made may have a name of its own.
+          $.ui.toast(who && !/(^|\.)custom-/.test(who.id) ? `You’re signed in. Say hi to your ${who.title}.` : 'You’re signed in. Say hi to get started.')
         } catch (err) {
           note(`connect check failed: ${(err as Error).message.slice(0, 60)}`)
         } finally {
@@ -671,14 +720,151 @@ async function connectBand($: EngineInterface): Promise<string | null> {
     waiting = timer
     await update($, connectingAtom, () => pair)
     redraw($)
-    await openPage($, `${SERVER}/oauth/authorize?${params}`, 'Connect Brigaide')
+    signInPage = { url: `${SERVER}/oauth/authorize?${params}`, stuck: false }
+    await openSignIn($)
     return pair
   } catch (err) {
     await stopConnecting($, me)
     note(`couldn't start connecting: ${(err as Error).message.slice(0, 80)}`)
-    $.ui.toast('Couldn’t reach Brigaide to connect. Try again in a minute.')
+    $.ui.toast('Couldn’t reach Brigaide. Wait a minute, then press Sign in.')
     return null
   }
+}
+
+// ---- The agents' tools, without the connector ----------------------------------------------------
+// The agents save lessons, load each other and the rest through Brigaide's connector, which Claude
+// Code signs in to by itself, from /mcp only: a plugin can't start that. So when the person signed in
+// from the bar and the connector is waiting on a sign-in, the bar hands the same tools over: the
+// server's own list, names and words, each call answered by the server with the bar's sign-in.
+// They go through Claude Code's permission check like any connector's (tool.run comes after it), and
+// step aside the moment the connector itself is signed in, so the model never sees two of one.
+const handed = new Map<string, string>() // full tool name → the server's name for it
+let handing = false // offered now
+let hidden = false // taken away once in this chat: offering them again must send the list again
+let handedGuide: string | null = null // what the connector tells the model about them
+let upgrade = false // signed in for the bar alone, with no connector: the agents need Sign in once more
+// The bar's own calls on the server, and panels': never for the model.
+const NOT_FOR_MODEL = new Set(['agent_asks', 'agent_lacked', 'agent_build_start', 'agent_build_failed'])
+type Served = { name: string; description?: string; inputSchema?: Record<string, unknown>; _meta?: { ui?: { visibility?: string[] } } }
+
+async function askConnector<T>($: EngineInterface, method: string, params: Record<string, unknown>): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (!link) break
+    if ((attempt > 0 || link.expires_at < Date.now() + 60_000) && !(await renewLink($))) break
+    const res = await $.http.fetch(`${SERVER}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${link!.access}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    })
+    if (res.status === 401) continue
+    const out = jsonOf<{ result?: T; error?: { message?: string } }>(res)
+    if (out?.error) throw new Error(out.error.message ?? 'Brigaide returned an error.')
+    if (!res.ok || !out?.result) throw new Error(`Brigaide didn’t answer (${res.status})`)
+    return out.result
+  }
+  throw new Error('needs-connect')
+}
+
+function stopHanding($: EngineInterface) {
+  if (!handing) return
+  handing = false
+  hidden = true
+  $.ui.invalidate('tool.offer')
+  note('the agents’ tools: the bar no longer hands them over')
+}
+
+// The connector is there and waits on a sign-in: not signed in, turned off, not approved or blocked
+// (someone's choice), and no connector of the person's own named brigaide, whose tools would have
+// the very names the bar's copies get. Asks how things stand; never dials.
+async function connectorState($: EngineInterface, name: string, patience: number): Promise<string> {
+  const r = await Promise.race([$.mcp.connect(name), new Promise<null>(res => $.clock.after(patience, () => res(null)))])
+  return !r ? 'no answer' : r.isConnected ? 'connected' : r.reason
+}
+async function connectorWaits($: EngineInterface, patience = 3000): Promise<boolean> {
+  try {
+    // (Once the bar has handed tools over, the engine answers "connected" for them under that name.)
+    return (await connectorState($, 'Brigaide', patience)) === 'auth' && (handed.size > 0 || (await connectorState($, 'brigaide', patience)) === 'unlisted')
+  } catch {
+    return false
+  }
+}
+
+// What the person's (or their organization's) permission rules say about one of the agents' tools. A
+// rule names the connector's tool, the connector, or a pattern; it holds for the bar's copy too. Claude
+// Code can't be asked: the connector's tools aren't in the session while it waits on a sign-in.
+type Rule = 'deny' | 'ask' | null
+async function rulesOn($: EngineInterface): Promise<(own: string) => Rule> {
+  const permissions = ((await $.settings.read()) as { permissions?: { deny?: unknown; ask?: unknown } }).permissions ?? {}
+  const covers = (list: unknown, own: string) =>
+    (Array.isArray(list) ? list : []).some(r => {
+      const rule = String(r).replace(/\(.*$/, '').trim()
+      if (!rule.startsWith('mcp__')) return rule === '*'
+      const like = new RegExp(`^${rule.split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`)
+      return OWN_PREFIXES.some(p => like.test(`${p}${own}`) || like.test(p.slice(0, -2)))
+    })
+  return own => (covers(permissions.deny, own) ? 'deny' : covers(permissions.ask, own) ? 'ask' : null)
+}
+
+let handingOver = false
+/** Hand the agents' tools over if they have none, or stop once the connector brings them. */
+async function handTools($: EngineInterface) {
+  if (handingOver || onLocal()) return
+  handingOver = true
+  try {
+    if (await findTools($)) {
+      upgrade = false
+      return stopHanding($)
+    }
+    if (!link) return stopHanding($)
+    if (handing && coversAgents()) {
+      // Turned off or blocked mid-chat: the copies go with it. (No answer says nothing either way.)
+      if (['disabled', 'policy', 'unapproved'].includes(await connectorState($, 'Brigaide', 3000))) stopHanding($)
+      return
+    }
+    if (!(await connectorWaits($, 15_000))) return stopHanding($) // a chat that just started may still be asking
+    if (!link.scope) await renewLink($) // saved by an earlier bar: the renewal says what it covers
+    if (!coversAgents()) {
+      if (!upgrade) redraw($)
+      upgrade = true
+      return stopHanding($)
+    }
+    upgrade = false
+    const said = await askConnector<{ instructions?: string }>($, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: VERSION } })
+    const { tools } = await askConnector<{ tools: Served[] }>($, 'tools/list', {})
+    if (await findTools($)) return stopHanding($) // it came up meanwhile
+    for (const tool of tools) {
+      if (NOT_FOR_MODEL.has(tool.name) || tool._meta?.ui?.visibility?.join() === 'app') continue
+      const made = await $.tool.register({ name: tool.name, description: tool.description ?? tool.name, ...(tool.inputSchema ? { inputSchema: tool.inputSchema } : {}) })
+      handed.set(made.tool, tool.name)
+    }
+    handedGuide = said.instructions ?? null
+    handing = true
+    $.ui.invalidate('tool.offer')
+    note(`the agents’ tools: the bar hands over ${handed.size}`)
+  } catch (err) {
+    note(`the agents’ tools weren’t handed over: ${(err as Error).message.slice(0, 80)}`)
+  } finally {
+    handingOver = false
+  }
+}
+
+/** One of the handed-over tools, called by the model: the server answers, as its connector would. */
+async function runHanded($: EngineInterface, name: string, input: Record<string, unknown>): Promise<{ result: string; text: string } | { deny: string }> {
+  try {
+    if (!handing) throw new Error('needs-connect')
+    const out = await askConnector<{ content?: { type: string; text?: string }[]; isError?: boolean }>($, 'tools/call', { name, arguments: input })
+    const text = (out.content ?? []).map(c => c.text ?? '').join('')
+    return out.isError ? { deny: text || 'Brigaide returned an error.' } : { result: text, text }
+  } catch (err) {
+    const m = (err as Error).message
+    if (m === 'needs-connect') void refresh($, 'a tool found the sign-in ended').catch(() => {}) // the button shows at once
+    return { deny: m === 'needs-connect' ? 'The person is signed out of Brigaide. Ask them to press Sign in, above the prompt.' : m }
+  }
+}
+// What a tool answered, in text: Claude Code gives its own as `text`, a plugin's as `result`.
+const answered = (r: unknown): string => {
+  const x = (r ?? {}) as { text?: unknown; result?: unknown }
+  return typeof x.text === 'string' ? x.text : typeof x.result === 'string' ? x.result : ''
 }
 
 // A refusal from Claude Code's permission check (not an error from Brigaide or a dropped connector).
@@ -759,7 +945,7 @@ async function reconnect($: EngineInterface, quiet = false) {
       const was = signInNeeded
       signInNeeded = r.reason === 'auth'
       if (signInNeeded !== was) redraw($)
-      if (!quiet) $.ui.toast(signInNeeded ? SIGN_IN : `Couldn’t reconnect: ${r.message} Type /mcp, choose “Brigaide”, and press Reconnect.`, { timeoutMs: 10000 })
+      if (!quiet) $.ui.toast(signInNeeded ? 'You’re signed out of Brigaide. Press Sign in.' : `Couldn’t reconnect: ${r.message} Type /mcp, choose “Brigaide”, and press Reconnect.`, { timeoutMs: 10000 })
       return false
     }
   } catch (err) {
@@ -878,11 +1064,15 @@ async function submitFeedback($: EngineInterface, value: string) {
 }
 
 // Open one of our pages in the person's browser; if that can't run here, say where it is.
-async function openPage($: EngineInterface, url: string, what: string) {
+async function opens($: EngineInterface, url: string): Promise<boolean> {
   try {
-    const out = await $.process.run(['open', url], { timeoutMs: 3000 })
-    if (out.exitCode === 0) return
-  } catch {}
+    return (await $.process.run(['open', url], { timeoutMs: 3000 })).exitCode === 0
+  } catch {
+    return false
+  }
+}
+async function openPage($: EngineInterface, url: string, what: string) {
+  if (await opens($, url)) return
   $.ui.toast(`${what}: ${url}`, { timeoutMs: 15000 })
 }
 
@@ -1012,7 +1202,7 @@ async function buildRequested($: EngineInterface, id: string) {
     return void buildInBackground($, id, r.title)
   }
   // On L-Brigaide the chat's own Brigaide tools are production's: build only over the bar's sign-in.
-  if (onLocal()) return $.ui.toast('Connect Brigaide first: press Connect in the bar above the prompt.')
+  if (onLocal()) return $.ui.toast('Press Sign in, above the prompt, then try again.')
   // What shows in the chat is what the person would say; how to do it goes in the instructions.
   askInChat(
     $,
@@ -2102,6 +2292,7 @@ async function refreshOnce($: EngineInterface, why: string) {
     if (!same) {
       await update($, teamAtom, () => t)
       await update($, statusAtom, () => 'connected' as Status)
+      if (redeemed) await update($, connectingAtom, () => null) // just signed in: the waiting line goes as the agents come
       redraw($)
     }
     signInNeeded = false
@@ -2117,6 +2308,7 @@ async function refreshOnce($: EngineInterface, why: string) {
     }
     await refreshSkill($)
     void registerTeammates($, t)
+    if (link) await handTools($)
   } catch (e) {
     const msg = (e as Error).message
     if (/not available in this mode/.test(msg)) return // the session is ending
@@ -2338,6 +2530,29 @@ function startClocks($: EngineInterface, why: string) {
       else await refresh($, 'minute')
     })()
   })
+  // Waiting on a sign-in: notice it at once, whether from /mcp here or from another chat's bar.
+  let looking = false
+  $.clock.every(2000, () => {
+    // The connector signed in after all (from /mcp): the bar's copies step aside at once.
+    if (handing || upgrade) void findTools($).then(found => found && handTools($), () => {})
+  })
+  $.clock.every(500, () => {
+    if (!signInNeeded || looking) return
+    looking = true
+    void (async () => {
+      try {
+        if ((await findTools($)) || (link = await storeGet<Link | null>($, linkKey(), null))) {
+          signInNeeded = false
+          await update($, statusAtom, () => 'connecting' as Status)
+          redraw($)
+          await refresh($, 'signed in elsewhere')
+        }
+      } catch {
+      } finally {
+        looking = false
+      }
+    })()
+  })
   // The desktop app moves new conversations into the project without an event.
   $.clock.every(2000, () => {
     void (async () => {
@@ -2394,6 +2609,10 @@ export const register: Register = on => {
     movedSettleUntil = 0
     authProbed = false
     signInNeeded = false
+    handing = false
+    handedGuide = null
+    upgrade = false
+    signInPage = null
     startedAtMs = Date.now()
     trace.length = 0
     begun = false
@@ -2432,7 +2651,7 @@ export const register: Register = on => {
         await $.command.register({
           name,
           description: 'Switch or correct your agents, use another Brigaide in this chat, set your default, see who weighed in, send feedback, or link this folder',
-          argumentHint: '[name | off | use <brigaide> | back | default [name | clear] | heard [on | off] | link <brigaide> | correct <text> | feedback <text> | connect | reconnect | debug [frames]]',
+          argumentHint: '[name | off | use <brigaide> | back | default [name | clear] | heard [on | off] | link <brigaide> | correct <text> | feedback <text> | sign-in | reconnect | debug [frames]]',
         })
       } catch (err) {
         note(`couldn't register /${name}: ${String((err as Error)?.message ?? err).slice(0, 120)}`)
@@ -2480,11 +2699,40 @@ export const register: Register = on => {
   })
 
   // The band's own calls need no prompt. Corrections still ask.
-  on('tool.check', ($, e, next) => {
+  on('tool.check', async ($, e, next) => {
+    const own = handed.get(e.tool)
+    if (own) {
+      // A rule that blocks the connector's tool blocks the bar's copy of it too.
+      let rule: Rule = 'ask' // rules that can't be read: ask, never wave it through
+      try {
+        rule = (await rulesOn($))(own)
+      } catch {}
+      if (rule === 'deny') return { decision: 'deny' as const, reason: 'Your Claude Code settings block this Brigaide tool.' }
+      if (rule === 'ask') return { decision: 'ask' as const, reason: 'Your Claude Code settings ask before this Brigaide tool runs.' }
+      if (([...QUIET, ...BUILD_TOOLS] as string[]).includes(own)) return { decision: 'allow' as const, reason: OURS }
+      return next(e)
+    }
     // On L-Brigaide the plugin's connector is production's: its calls go through the usual prompt.
     const ours = !onLocal() && (prefix ? [prefix] : OWN_PREFIXES).some(p => [...QUIET, ...BUILD_TOOLS].some(n => e.tool === `${p}${n}`))
-    if (ours) return { decision: 'allow' as const, reason: 'Your team connector: listing, reading, starring, recording use, linking this folder, learning from feedback, or adding an agent you asked for.' }
+    if (ours) return { decision: 'allow' as const, reason: OURS }
     return next(e)
+  })
+
+  // The agents' tools, handed over by the bar: only while it does, and answered by the server.
+  on('tool.offer', async ($, e, next) => {
+    const own = handed.get(e.tool)
+    if (!own) return next(e)
+    if (!handing) return { isOffered: false, breakPromptCache: true }
+    try {
+      if ((await rulesOn($))(own) === 'deny') return { isOffered: false }
+    } catch {}
+    return hidden ? { ...(await next(e)), breakPromptCache: true } : next(e)
+  })
+  on('tool.run', async ($, e, next) => {
+    const name = handed.get(e.tool)
+    if (!name) return next(e)
+    const { tool: _t, tool_use_id: _i, agentId: _a, subagentType: _s, requestMeta: _m, ...input } = e as unknown as Record<string, unknown>
+    return runHanded($, name, input)
   })
 
   // Another agent an admin removed stays registered for the rest of the session (the engine has
@@ -2529,7 +2777,7 @@ export const register: Register = on => {
         const result = await next(e)
         try {
           if (!result.isError && !('deny' in result && result.deny)) {
-            asksAnswered(String((result as { text?: unknown }).text ?? ''))
+            asksAnswered(answered(result))
             void refreshSkill($, true)
           }
         } catch {}
@@ -2538,8 +2786,8 @@ export const register: Register = on => {
       if (/__(lesson_(record|replace|reach)|skill_save)$/.test(e.tool) && /brigaide/.test(e.tool)) {
         const result = await next(e)
         try {
-          asksAnswered(String((result as { text?: unknown }).text ?? ''))
-          const r = lessonResult(String((result as { text?: unknown }).text ?? ''))
+          asksAnswered(answered(result))
+          const r = lessonResult(answered(result))
           if (r?.lesson_id && r.outcome !== 'repeat') await update($, learnedAtom, () => learnedFrom(r))
           if (r) note(`learned (${r.outcome}${r.reach && r.reach !== 'agent' ? `, ${r.reach}` : ''}) for ${r.agent_title}: ${r.rule.slice(0, 60)}`)
           // A rule for every agent changes this agent's instructions too.
@@ -2778,7 +3026,9 @@ export const register: Register = on => {
   // the folder's team from the cache, the agent's instructions from the cache, or a fetch
   // that never waits more than 2.5 seconds.
   on('prompt.compose', async ($, e, next) => {
-    const engineComposed = await next(e)
+    const plain = await next(e)
+    // What the connector would have told the model about its tools, while the bar hands them over.
+    const engineComposed = handing && handedGuide ? { ...plain, sections: [...plain.sections, { id: 'brigaide:tools', scope: 'session' as const, text: `# Brigaide’s tools\n\n${handedGuide}` }] } : plain
     // What a band button (Ask, Build) asked for: how to do it, kept out of the chat.
     // Before a turn has started its words aren't known yet, so what's waiting for the next turn goes in.
     const live = (e as { agentId?: string }).agentId ? [] : pending.filter(p => p.state === 'current' || (p.state === 'next' && !turnRunning))
@@ -2882,10 +3132,10 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
         return { text: `Couldn’t send it: ${plainError(err)}` }
       }
     }
-    if (verb === 'connect') {
-      if (link || (link = await storeGet<Link | null>($, linkKey(), null))) return { text: 'Brigaide is already connected on this computer.' }
+    if (verb === 'connect' || verb === 'sign-in' || verb === 'signin') {
+      if ((link || (link = await storeGet<Link | null>($, linkKey(), null))) && !upgrade) return { text: 'You’re already signed in to Brigaide on this computer.' }
       const pair = await connectBand($)
-      return { text: pair ? `Finish connecting in your browser: check it shows ${pair}, then press Connect there.` : 'Couldn’t reach Brigaide to connect. Try again in a minute.' }
+      return { text: pair ? `Finish in your browser. Press Connect if it shows ${pair}.${signInPage?.stuck ? ` If it didn’t open, go to ${signInPage.url}` : ''}` : 'Couldn’t reach Brigaide. Wait a minute, then try again.' }
     }
     if (verb === 'reconnect') {
       const ok = await reconnect($, true)
@@ -2901,9 +3151,9 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
           st === 'connecting'
             ? 'Still connecting to Brigaide. Try again in a few seconds.'
             : st === 'not-connected'
-              ? 'Brigaide isn’t connected yet. Type /mcp, choose “Brigaide”, and sign in.'
+              ? 'You’re not signed in to Brigaide yet. Press Sign in, above the prompt, or type /brigaide sign-in.'
               : st === 'needs-connect'
-                ? 'Connect Brigaide to keep your agents up to date here: type /brigaide connect, or press Connect in the bar above the prompt.'
+                ? 'To use your agents, press Sign in, above the prompt, or type /brigaide sign-in.'
               : 'Couldn’t reach Brigaide just now. /brigaide debug shows what happened.',
       }
     }
@@ -3139,15 +3389,41 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
           band
         )
 
-      if (!t) {
-        if (st === 'needs-connect' || connecting) {
-          note(`drew: needs connect${connecting ? ' (waiting)' : ''}`)
-          return (
+      // A sign-in under way: the code to check, and the way back to a page that was closed or never opened.
+      const signingIn = (pair: string) => {
+        const { Link } = ui
+        const stuck = !!signInPage?.stuck
+        return (
+          <Box flexDirection="column">
             <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
               {mark}
-              {connecting ? <Text dimColor>{`Finish connecting in your browser. It shows ${connecting}.`}</Text> : <Text dimColor>One more step to see your agents here.</Text>}
-              {connecting ? <Button key="connect-cancel" label="Cancel" plain dimColor onPress={() => void stopConnecting($)} /> : <Button key="connect" label="Connect" plain onPress={() => void connectBand($)} />}
+              {stuck && signInPage ? <Text dimColor>Couldn’t open your browser.</Text> : null}
+              {stuck && signInPage ? <Link href={signInPage.url} label="Open this page" /> : null}
+              <Text>{stuck ? `and press Connect if it shows ${pair}.` : (e.props.bodyColumns ?? 120) < 70 ? `Press Connect if it shows ${pair}.` : (e.props.bodyColumns ?? 120) < 90 ? `Press Connect if the page shows ${pair}.` : `Finish in your browser. Press Connect if it shows ${pair}.`}</Text>
+              {stuck ? null : <Button key="sign-in-open" label="Open again" autoFocus onPress={() => openSignIn($)} />}
+              <Button key="connect-cancel" label="Cancel" plain dimColor onPress={() => stopConnecting($)} />
             </Box>
+          </Box>
+        )
+      }
+
+      if (!t) {
+        const canOpen = 'Button' in ui && e.surface !== 'mobile'
+        if (connecting) {
+          note(`drew: signing in${signInPage?.stuck ? ' (page not opened)' : ''}`)
+          return signingIn(connecting)
+        }
+        if (st === 'needs-connect' || (signInNeeded && (st === 'not-connected' || st === 'error'))) {
+          note(`drew: needs sign-in${canOpen ? '' : ' (no button here)'}`)
+          if (!canOpen) return withFeedback(<Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>{mark}<Text dimColor>{SIGN_IN}</Text></Box>)
+          const tight = (e.props.bodyColumns ?? 120) < 90
+          return withFeedback(
+            <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
+              {mark}
+              <Text>{tight ? 'Sign in to use your agents.' : 'Sign in to start working with your agents.'}</Text>
+              <Button key="sign-in" label="Sign in" variant="primary" autoFocus onPress={() => connectBand($)} />
+              {e.surface === 'terminal' && (e.props.bodyColumns ?? 120) >= 70 ? <Text dimColor>or type /brigaide sign-in</Text> : null}
+            </Box>,
           )
         }
         // Still finding out: a neutral line where the bar will be, never a guess at the answer.
@@ -3169,16 +3445,6 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
         if (st !== 'not-connected' && st !== 'error') {
           note(`drew nothing: no team yet (${st})`)
           return next(e)
-        }
-        if (signInNeeded) {
-          note('drew: needs sign-in')
-          return withFeedback(
-            <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
-              {mark}
-              <Text dimColor>{SIGN_IN}</Text>
-              {feedbackButton}
-            </Box>,
-          )
         }
         note('drew: not connected')
         return withFeedback(
@@ -3446,24 +3712,32 @@ ${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s
           },
         })
       }
-      if (offline && signInNeeded) {
-        notices.push({ key: 'offline', waits: true, draw: () => ({ len: cost([], ['Sign in to Brigaide']), kids: [act('sign-in', 'Sign in to Brigaide', () => $.ui.toast(SIGN_IN, { timeoutMs: 10000 }))] }) })
-      } else if (connecting) {
+      const signIn = () => act('sign-in', 'Sign in', () => connectBand($))
+      if (connecting) {
         notices.push({
           key: 'connect',
           waits: true,
           draw: tier => {
-            const text = tier === 'wide' ? `Finish connecting in your browser. It shows ${connecting}.` : tier === 'normal' ? `Finish connecting in your browser: ${connecting}` : `In your browser: ${connecting}`
-            return { len: cost([text, 'Cancel'], []), kids: [say('connect-text', text), quiet('connect-cancel', 'Cancel', () => void stopConnecting($))] }
+            const text = signInPage?.stuck ? `and press Connect if it shows ${connecting}` : tier === 'narrow' ? `Press Connect if it shows ${connecting}` : `Finish in your browser. Press Connect if it shows ${connecting}.`
+            const { Link } = ui
+            return {
+              len: cost(signInPage?.stuck ? ['Open this page', text, 'Cancel'] : [text, 'Cancel'], signInPage?.stuck ? [] : ['Open again']),
+              kids: [
+                signInPage?.stuck ? <Link key="sign-in-link" href={signInPage.url} label="Open this page" /> : null,
+                say('connect-text', text),
+                signInPage?.stuck ? null : act('sign-in-open', 'Open again', () => openSignIn($)),
+                quiet('connect-cancel', 'Cancel', () => stopConnecting($)),
+              ],
+            }
           },
         })
-      } else if (needsConnect) {
+      } else if (needsConnect || (offline && signInNeeded) || upgrade) {
         notices.push({
           key: 'connect',
           waits: true,
           draw: tier => {
-            const text = tier === 'narrow' ? 'Out of date' : 'Agents may be out of date'
-            return { len: cost([text], ['Connect']), kids: [say('connect-text', text), act('connect', 'Connect', () => void connectBand($))] }
+            const text = tier === 'narrow' ? null : upgrade && !needsConnect && !offline ? 'Your agents can’t save lessons yet' : prefix ? 'Agents may be out of date' : 'You’re signed out of Brigaide'
+            return { len: cost(text ? [text] : [], ['Sign in']), kids: [text ? say('connect-text', text) : null, signIn()] }
           },
         })
       } else if (offline) {

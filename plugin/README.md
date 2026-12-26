@@ -13,8 +13,11 @@ card). Step-by-step install, with pictures: <https://app.brigaide.ai/install/cla
 - **The Brigaide connector** (`.mcp.json`): `https://app.brigaide.ai/mcp`, signed in with your
   Brigaide account. It gives Claude your agents' instructions, lessons and skills, and records a
   lesson when you correct an agent.
-- **The bar** (`hooks/register.tsx`): draws the agent you're working with above the prompt, lets you
-  switch, star or turn agents off, and adds the chosen agent's instructions to the session.
+- **Sign in**, on the bar: press it once, then press Connect in your browser, and both the bar and
+  your agents work. If you haven't signed in to the connector through `/mcp`, the bar gives Claude
+  the same tools from the same server, and Claude Code still asks for its usual permissions. Your
+  sign-in is kept in the plugin's storage on this computer until you disconnect Claude Code on your
+  Connect your AI page.
 
 ## What it runs and sends
 
