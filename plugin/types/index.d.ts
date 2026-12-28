@@ -121,6 +121,9 @@ export type Elsewhere = { id: string; title: string; app: string; url: string; /
 /** pinned: not a pick the person made, but the agent the chat began with, kept so a changed default never moves it. */
 export type Choice = { id: string | null; pinned?: boolean }
 
+/** What the conversation's model has been told: who it is (null: no agent), and a short mark of each text it was given. */
+export type Told = { agent: string | null; instructions: string; team: string; asks: string; tidy: string; tools: string }
+
 /** connecting: the connector isn't up yet (normal for the first seconds of a session). */
 /** needs-connect: Claude Code's permission check refused the band's calls, and the band hasn't signed in on its own yet (Connect). */
 export type Status = 'connecting' | 'not-connected' | 'connected' | 'error' | 'needs-connect'
@@ -137,6 +140,8 @@ declare module 'claude-code' {
       team: Team | null
       /** The person's choice in this conversation; null until they choose (the project's default applies). */
       choice: Choice | null
+      /** What the model has been told, so a change goes beside the next message; null until the system prompt is first written. */
+      told: Told | null
       /** Which of two spellings of the resting value the agent menu has, flipped by each action picked in it. */
       menuRest: boolean
       skill: Skill | null

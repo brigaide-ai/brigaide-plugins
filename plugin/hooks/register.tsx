@@ -28,7 +28,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Choice, Elsewhere, FeedbackDraft, Handoff, Heard, Learned, Missed, Skill, Status, Team, TeamAgent } from '../types'
+import type { Choice, Elsewhere, FeedbackDraft, Handoff, Heard, Learned, Missed, Skill, Status, Told, Team, TeamAgent } from '../types'
 
 const QUICK = 3 // agents shown as buttons; the rest are in the menu
 // The order the quick switches were first drawn in, for this chat: using an agent reorders the
@@ -113,6 +113,8 @@ const placeAtom = atom({ plugin: 'brigaide', key: 'place' } as const, null as st
 const homeAtom = atom({ plugin: 'brigaide', key: 'home' } as const, null as Home | null)
 // The agent menu lists the Brigaides to pick from (after "Use another Brigaide…").
 const pickingAtom = atom({ plugin: 'brigaide', key: 'picking' } as const, false as boolean)
+// What this conversation's model has been told (toldNow); null until its system prompt is first written.
+const toldAtom = atom({ plugin: 'brigaide', key: 'told' } as const, null as Told | null)
 type Home = { slug: string; name: string | null }
 const slugOf = (t: Team | null | undefined) => t?.project?.slug ?? EVERYWHERE
 const EVERYWHERE_LABEL = 'Global agents only'
@@ -137,6 +139,7 @@ const openUrl = (a: TeamAgent) => (a.runs_in === 'gemini' ? 'https://gemini.goog
 // setup); without it the agent is only listed, and the reason is said in words.
 type Codex = { state: 'unknown' | 'ready' | 'missing' | 'signed-out'; bin: string; at: number }
 let codex: Codex = { state: 'unknown', bin: '', at: 0 }
+let codexLooked = false // a first look has finished, whatever came of it
 let codexChecking: Promise<void> | null = null
 const FIND_CODEX = 'command -v codex 2>/dev/null || for p in "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex" "/Applications/Codex.app/Contents/Resources/codex" "$HOME/.local/bin/codex" /opt/homebrew/bin/codex /usr/local/bin/codex; do [ -x "$p" ] && { echo "$p"; break; }; done'
 function checkCodex($: EngineInterface, force = false): Promise<void> {
@@ -155,9 +158,11 @@ function checkCodex($: EngineInterface, force = false): Promise<void> {
       }
     } catch (err) {
       // Couldn't tell (a slow machine, a sandbox): ask again later, and don't promise anything meanwhile.
-      codex = { state: 'unknown', bin: '', at: 0 }
+      // (A slow check says nothing new: keep what was known, and look again next time.)
+      codex = { ...codex, at: 0 }
       note(`couldn't check for Codex: ${(err as Error).message.slice(0, 60)}`)
     }
+    codexLooked = true
     if (codex.state !== was) {
       note(`Codex: ${codex.state}`)
       redraw($)
@@ -337,7 +342,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.17.1'
+const VERSION = '0.17.2'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -1666,6 +1671,7 @@ let installedSkills: InstalledSkill[] = []
 let skillsScannedFor = ''
 let skillsScannedAt = 0
 let skillsDirty = false
+let skillsLooked = false // a first look has finished, whatever came of it
 const SKILL_FILE = /\/\.claude\/skills\/(?:.+\/)?([^/]+)\/SKILL\.md$/
 const FIND_SKILLS = `for d in "$HOME/.claude/skills" "$1/.claude/skills"; do [ -d "$d" ] && find "$d" -maxdepth 4 -name SKILL.md 2>/dev/null; done | while IFS= read -r f; do n=$(grep -m1 '^name:' "$f" | cut -d: -f2- | sed 's/^ *//'); ds=$(grep -m1 '^description:' "$f" | cut -d: -f2- | sed 's/^ *//' | cut -c1-300); printf '%s\\t%s\\t%s\\n' "$f" "$n" "$ds"; done`
 
@@ -1693,6 +1699,7 @@ async function scanSkills($: EngineInterface, root: string): Promise<void> {
   } catch (err) {
     note(`couldn't look for skills: ${(err as Error).message.slice(0, 60)}`)
   }
+  skillsLooked = true
 }
 
 // What the team server is told about: the project's skills (they belong to the folder), and a
@@ -2693,6 +2700,181 @@ async function startedLate($: EngineInterface, from: string): Promise<boolean> {
   return true
 }
 
+// ---- Telling the model what changed ---------------------------------------------------------------
+// Claude Code sends the system prompt it wrote for a conversation's first message with every later
+// one, until the conversation is compacted or cleared: a different answer from prompt.compose isn't
+// sent. So a switch of agent used to change the bar and nothing else (2026-12-28). What changed since
+// goes beside the person's next message instead (prompt.submit's context, which they don't see).
+// `told` says what the model has, and is kept with the conversation, so a resume or a rewind agrees
+// with it. When in doubt, tell it again: twice is harmless, never is the bug.
+const UNKNOWN: Told = { agent: '?', instructions: '', team: '', asks: '', tidy: '', tools: '' }
+let lastComposed: Told | null = null // what the newest system prompt says: the one a compaction sends
+
+// Lines sorted, so the server's order (it moves with use) isn't a change.
+function sigOf(text: string): string {
+  if (!text) return ''
+  let h = 5381
+  for (const c of text.split('\n').sort().join('\n')) h = ((h * 33) ^ c.codePointAt(0)!) >>> 0
+  return `${text.length.toString(36)}.${h.toString(36)}`
+}
+
+const whereOf = (t: Team | null) => {
+  const org = t?.organization ?? 'your organization'
+  return t?.project ? `${t.project.name} (${org})` : org
+}
+
+/** The agent's own part: who it is and its instructions. */
+function agentText(t: Team | null, s: Skill): string {
+  const body = s.markdown.replace(/^---\n[\s\S]*?\n---\n/, '').replace(/^# .+\n+/, '').trim()
+  const skills = skillsSection(s.markdown)
+  return `# You are ${whereOf(t)}'s ${s.title}
+
+For this conversation you are ${s.title}, an agent in ${t?.project ? `${t.project.name}’s Brigaide` : 'their Brigaide'}. The person chose you from the bar above the prompt (or you're this Brigaide's starting agent), so don't announce or label who you are. If earlier replies came from another agent, you are ${s.title} from now on.
+
+Your instructions (version ${s.rev}, kept by ${t?.organization ?? 'your organization'}):
+
+${body}${skills ? `\n\n${skills}` : ''}${s.context ? `\n\n${s.context}` : ''}`
+}
+
+/** The other agents and when to ask them. */
+const teamText = (t: Team | null, id: string | null) => [rosterSection(t, id), rulesSection(t, id)].filter(Boolean).join('\n\n')
+
+function requestText(t: Team | null, id: string | null): string | null {
+  const asked = requestRules(t, id)
+  return asked.length
+    ? `## For this request\n\nThe person’s message calls for agents under your Brigaide’s hand-offs:\n\n${asked.map(({ rule, why }) => `- ${rule.to_title}${why ? ` (${why})` : ''}: bring them in ${rule.stage}, to ${rule.ask}. (subagent_type "${subType(rule.to)}")`).join('\n')}\n\nDo it as part of this reply unless it clearly doesn’t apply.`
+    : null
+}
+
+const CHANGES_NOTE = 'If the person switches agent, or an agent’s instructions change, during this conversation, a note from Brigaide comes with their next message. Follow the newest one: it replaces the agent instructions here.'
+
+const toolsText = () => (handing && handedGuide ? `# Brigaide’s tools\n\n${handedGuide}` : null)
+
+/** What the model would be told now, in short. No `s` for a chosen agent: its instructions couldn't be loaded. */
+function toldNow(t: Team | null, id: string | null, s: Skill | null): Told {
+  const paused = isPaused(t)
+  const as = !paused && id && s?.id === id ? id : null
+  return {
+    agent: as,
+    instructions: as ? sigOf(agentText(t, s!)) : '',
+    team: paused ? '' : sigOf(teamText(t, as)),
+    asks: as ? sigOf(asksSection(as) ?? '') : '',
+    tidy: as ? sigOf(tidySection(as) ?? '') : '',
+    tools: sigOf(toolsText() ?? ''),
+  }
+}
+
+/** The chosen agent's instructions: what's held, else this machine's copy, else a fetch of 2.5 seconds at most. */
+async function currentSkill($: EngineInterface, id: string): Promise<Skill | null> {
+  let s = await read($, skillAtom)
+  if (s?.id !== id) s = (await storeGet<Record<string, Skill>>($, 'skills', {}))[id] ?? null
+  if (!s) {
+    await Promise.race([refreshSkill($, true), new Promise<void>(r => $.clock.after(2500, () => r()))])
+    s = await read($, skillAtom)
+  }
+  return s?.id === id ? s : null
+}
+
+/** A tidy or questions waiting for this agent: taken on as the person's own turn starts, and never holding it more than 1.5 seconds. */
+async function takeWaiting($: EngineInterface, id: string) {
+  const waits: Promise<void>[] = []
+  if (tidyDue === id && !tidySection(id)) waits.push(takeTidy($, id))
+  if (asksDue === id && !asksSection(id)) waits.push(takeAsks($, id))
+  if (waits.length) await Promise.race([Promise.all(waits), new Promise<void>(r => $.clock.after(1500, () => r()))])
+}
+
+/** What to put beside this message: everything the model hasn't been told. Null while its system prompt is still to be written, which says it all. */
+async function catchUp($: EngineInterface, said: string, withRequest = true): Promise<{ context: string[]; told: Told } | null> {
+  const told = await read($, toldAtom)
+  if (!told) return null
+  const t = (await read($, teamAtom)) ?? (await savedTeam($).catch(() => null))
+  const id = isPaused(t) ? null : activeId(t, await read($, choiceAtom))
+  const s = id ? await currentSkill($, id) : null
+  if (id && s) await takeWaiting($, id)
+  const now = toldNow(t, id, s)
+  const context: string[] = []
+  // The agent couldn't be loaded: say nothing about who it is rather than something wrong; the next message tries again.
+  const unknown = !t || (!!id && !s)
+  if (unknown) {
+    now.agent = told.agent
+    now.instructions = told.instructions
+    now.team = told.team
+    now.asks = told.asks
+    now.tidy = told.tidy
+  } else {
+    // Just started or resumed, and this computer's skills or Codex haven't been looked at yet: what
+    // would differ is only that, so wait for the answer rather than send it all twice.
+    if (now.agent === told.agent) {
+      if (!skillsLooked) now.instructions = told.instructions
+      if (!codexLooked && t!.agents.some(a => a.runs_in === 'chatgpt')) now.team = told.team
+    }
+    if (now.agent && now.agent !== told.agent) {
+      context.push(`From Brigaide: the person is now talking to ${s!.title}, chosen in the bar above the prompt. From this message on, what follows replaces the agent instructions in your system prompt and in any earlier note from Brigaide.\n\n${agentText(t, s!)}\n\n${learningSection(now.agent)}`)
+    } else if (now.agent && now.instructions !== told.instructions) {
+      context.push(`From Brigaide: your instructions as ${s!.title} have changed. From this message on, these replace the earlier ones.\n\n${agentText(t, s!)}`)
+    } else if (!now.agent && told.agent) {
+      context.push(`From Brigaide: ${isPaused(t) ? 'this organization’s agents are paused' : 'the person chose to talk to no agent, in the bar above the prompt'}. From this message on you are ${mainAgent ? `${mainAgent.title}, as your system prompt describes` : 'Claude'}, not one of Brigaide’s agents: stop following the agent instructions you were given earlier in this conversation.`)
+    }
+    if (now.team !== told.team) {
+      const text = isPaused(t) ? '' : teamText(t, now.agent)
+      if (text) context.push(`From Brigaide: the agents here and when to ask them, as of this message. This replaces any earlier list.\n\n${text}`)
+      else context.push(`From Brigaide: none of the agents listed earlier can weigh in now${isPaused(t) ? ', because this organization’s agents are paused' : ''}. Do the work without them.`)
+    }
+    const asks = now.agent ? asksSection(now.agent) : null
+    if (asks && now.asks !== told.asks) context.push(asks)
+    const tidy = now.agent ? tidySection(now.agent) : null
+    if (tidy && now.tidy !== told.tidy) context.push(tidy)
+    // For this message alone, so it goes every time.
+    // (Only for the message the check read: a press of Ask isn't a new request.)
+    const request = isPaused(t) || !withRequest || said !== lastRequest ? null : requestText(t, now.agent)
+    if (request) context.push(request)
+  }
+  const tools = toolsText()
+  if (tools && now.tools !== told.tools) context.push(tools)
+  for (const p of pending) if (p.said === said && p.state !== 'current') context.push(p.how)
+  if (now.agent !== told.agent) note(`told the model it is ${now.agent ?? 'no agent'} now`)
+  else if (now.instructions !== told.instructions) note(`told the model ${now.agent}’s new instructions`)
+  return { context, told: now }
+}
+
+const keepTold = ($: EngineInterface, told: Told) => update($, toldAtom, () => told, { lasts: 'transcript' })
+
+// Messages typed while a reply was running, and what each carried. One may start its turn much later,
+// after another switch, or be taken back: what it carried counts as told only once its turn starts.
+const queued = new Map<string, Told>()
+
+/** Sends a message on, with whatever the model hasn't been told beside it. Never the reason a message fails. */
+async function sendOn<E extends { text: string; turnId?: string; context?: readonly string[] }, R>($: EngineInterface, e: E, next: (e: E) => Promise<R>): Promise<R> {
+  let more: Awaited<ReturnType<typeof catchUp>> = null
+  try {
+    more = await catchUp($, e.text)
+  } catch (err) {
+    note(`couldn't work out what changed: ${String((err as Error)?.message ?? err).slice(0, 80)}`)
+  }
+  if (more && e.turnId) queued.set(e.text, more.told)
+  const result = await next(more?.context.length ? { ...e, context: [...(e.context ?? []), ...more.context] } : e)
+  // (Refused: the model never read it.)
+  const refused = (result as { drop?: unknown } | undefined)?.drop !== undefined
+  if (e.turnId) {
+    if (refused) queued.delete(e.text)
+    // It may join the running reply instead, with no turn of its own: what the model has is unsure until
+    // its turn starts, so a switch back meanwhile is told too.
+    else if (more && JSON.stringify(more.told) !== JSON.stringify(await read($, toldAtom))) await keepTold($, UNKNOWN).catch(() => {})
+  } else if (more && !refused) await keepTold($, more.told).catch(() => {})
+  return result
+}
+
+/** The same as a turn starts: for a message the bar sent itself, or one that waited behind a reply. */
+async function tellNow($: EngineInterface, said: string) {
+  const more = await catchUp($, said, false)
+  if (!more) return
+  if (more.context.length) {
+    const kept = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: more.context.join('\n\n') }] } })
+    if (kept.deny !== undefined) return
+  }
+  await keepTold($, more.told)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     starting = true
@@ -2782,6 +2964,13 @@ export const register: Register = on => {
     const savedPlace = (await storeGet<Record<string, string>>($, 'places', {}))[sessionId] ?? null
     await update($, placeAtom, () => savedPlace)
     await update($, pickingAtom, () => false)
+    // A conversation that already has messages and no record of what it was told (an older Brigaide's):
+    // its system prompt stands, so it's told everything once.
+    lastComposed = null
+    queued.clear()
+    try {
+      if (!(await read($, toldAtom)) && (await $.session.messages()).length) await keepTold($, UNKNOWN)
+    } catch {}
     const result = await next(e)
     await registerCachedTeammates($)
     return result
@@ -2790,6 +2979,14 @@ export const register: Register = on => {
       starting = false
       startClocks($, 'start')
     }
+  })
+
+  // Compacted: the earlier notes went into a summary, and the newest system prompt goes out.
+  // (A compaction prepared ahead, `precompute`, changes nothing yet.)
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (!e.agentId && e.trigger !== 'precompute' && !('skip' in result && result.skip) && (await read($, toldAtom))) await keepTold($, lastComposed ?? UNKNOWN).catch(() => {})
+    return result
   })
 
   on('session.attach', async ($, e, next) => {
@@ -3001,6 +3198,17 @@ export const register: Register = on => {
 
   // While a turn runs, the band's mark is a dot moving down it. The interval runs only then.
   on('turn.start', async ($, e, next) => {
+    // The bar's own messages (Ask, Build) never pass its prompt.submit, so what the model needs for
+    // one joins the conversation here, ahead of the reply.
+    // A message that waited behind a reply carried what was new when it was typed: add what changed since.
+    if (!e.agentId) {
+      const carried = queued.get(e.text)
+      queued.delete(e.text)
+      try {
+        if (carried) await keepTold($, carried)
+        if (carried || pending.some(p => p.said === e.text)) await tellNow($, e.text)
+      } catch {}
+    }
     const result = await next(e)
     if (e.agentId) return result
     turnRunning = true
@@ -3095,7 +3303,7 @@ export const register: Register = on => {
   const NOT_A_PERSON = new Set(['task-notification', 'peer', 'observer', 'observer-activity', 'auto-continuation'])
   on('prompt.submit', async ($, e, next) => {
     // Our own reminders, and other plugins' prompts, go straight through.
-    if (e.origin?.kind === 'plugin') return next(e)
+    if (e.origin?.kind === 'plugin') return sendOn($, e, next) // another plugin's
     begun = true
     // A turn a person didn't start (another agent reporting back, a background task's notice) isn't a
     // request to check against the hand-offs: its words named agents, and the bar then said they
@@ -3124,20 +3332,26 @@ export const register: Register = on => {
       if (id) void recordUse($, id)
       if ((await read($, statusAtom)) === 'connected') await pinCurrent($, 'the chat has begun')
     })().catch(() => {})
-    return next(e)
+    // The hand-off check is part of what goes beside the message, so give it its moment. (The first
+    // message's goes in the system prompt, which waits for it there.)
+    if (judging && (await read($, toldAtom)) && (!judged || judged.text !== lastRequest)) await Promise.race([judging, new Promise<void>(r => $.clock.after(1500, () => r()))])
+    return sendOn($, e, next)
   })
 
   // The system prompt can be written before anything has loaded (a new conversation's first
   // turn), and isn't written again for that turn. So this step finds what it needs itself:
   // the folder's team from the cache, the agent's instructions from the cache, or a fetch
-  // that never waits more than 2.5 seconds.
+  // that never waits more than 2.5 seconds. Only a conversation's first answer is sent (and the
+  // newest after a compaction): what changes later goes beside a message (catchUp).
   on('prompt.compose', async ($, e, next) => {
     const plain = await next(e)
+    const own = !(e as { agentId?: string }).agentId
     // What the connector would have told the model about its tools, while the bar hands them over.
-    const engineComposed = handing && handedGuide ? { ...plain, sections: [...plain.sections, { id: 'brigaide:tools', scope: 'session' as const, text: `# Brigaide’s tools\n\n${handedGuide}` }] } : plain
+    const tools = toolsText()
+    const engineComposed = tools ? { ...plain, sections: [...plain.sections, { id: 'brigaide:tools', scope: 'session' as const, text: tools }] } : plain
     // What a band button (Ask, Build) asked for: how to do it, kept out of the chat.
     // Before a turn has started its words aren't known yet, so what's waiting for the next turn goes in.
-    const live = (e as { agentId?: string }).agentId ? [] : pending.filter(p => p.state === 'current' || (p.state === 'next' && !turnRunning))
+    const live = own ? pending.filter(p => p.state === 'current' || (p.state === 'next' && !turnRunning)) : []
     const composed = live.length ? { ...engineComposed, sections: [...engineComposed.sections, { id: 'brigaide:asked', scope: 'session' as const, text: live.map(p => p.how).join('\n\n') }] } : engineComposed
     let t = await read($, teamAtom)
     if (!t) {
@@ -3145,61 +3359,53 @@ export const register: Register = on => {
         t = await savedTeam($)
       } catch {}
     }
+    // What this answer says, for telling the model only what's new later. (/context measures; it sends nothing.)
+    const saying = async (id: string | null, s: Skill | null) => {
+      if (!own || e.traits?.includes('analysis')) return
+      lastComposed = toldNow(t, id, s)
+      try {
+        if (!(await read($, toldAtom))) await keepTold($, lastComposed)
+      } catch {}
+    }
     // Paused: nothing about agents goes into the prompt, so Claude never hands work to one that's gone.
     if (isPaused(t)) {
       note('composed with no agent: this organization’s agents are paused')
+      await saying(null, null)
       return engineComposed
     }
     const id = activeId(t, await read($, choiceAtom))
-    const rules = rulesSection(t, id)
-    const roster = rosterSection(t, id)
-    if (judging && (!judged || judged.text !== lastRequest)) await Promise.race([judging, new Promise<void>(r => $.clock.after(1500, () => r()))])
-    const asked = requestRules(t, id)
-    const forRequest = asked.length
-      ? `## For this request\n\nThe person’s message calls for agents under your Brigaide’s hand-offs:\n\n${asked.map(({ rule, why }) => `- ${rule.to_title}${why ? ` (${why})` : ''}: bring them in ${rule.stage}, to ${rule.ask}. (subagent_type "${subType(rule.to)}")`).join('\n')}\n\nDo it as part of this reply unless it clearly doesn’t apply.`
-      : null
+    // (Later messages waited for the check themselves, and this answer isn't sent.)
+    if (judging && !(await read($, toldAtom)) && (!judged || judged.text !== lastRequest)) await Promise.race([judging, new Promise<void>(r => $.clock.after(1500, () => r()))])
+    const forRequest = requestText(t, id)
     if (!id) {
+      const rules = rulesSection(t, id)
       note(`composed with no ${mainAgent ? `Brigaide agent (runs as the folder's ${mainAgent.name})` : 'agent'}${rules ? ', with the Brigaide’s hand-off rules' : ''}`)
+      await saying(null, null)
       if (!t?.agents.length) return composed
-      if (!rules) return { sections: [...composed.sections, { id: 'brigaide:learning', scope: 'session' as const, text: `# Your Brigaide’s agents\n\nYou’re working in a folder whose Brigaide has agents.\n\n${roster}${forRequest ? `\n\n${forRequest}` : ''}\n\n${learningSection(null)}` }] }
       return {
-        sections: [...composed.sections, { id: 'brigaide:handoffs', scope: 'session' as const, text: `# Your Brigaide’s agents\n\nYou’re working in a folder whose Brigaide has agents.\n\n${roster}\n\n${rules}${forRequest ? `\n\n${forRequest}` : ''}\n\n${learningSection(null)}` }],
+        sections: [...composed.sections, { id: rules ? 'brigaide:handoffs' : 'brigaide:learning', scope: 'session' as const, text: `# Your Brigaide’s agents\n\nYou’re working in a folder whose Brigaide has agents.\n\n${teamText(t, null)}${forRequest ? `\n\n${forRequest}` : ''}\n\n${learningSection(null)}\n\n${CHANGES_NOTE}` }],
       }
     }
-    let s = await read($, skillAtom)
-    if (s?.id !== id) s = (await storeGet<Record<string, Skill>>($, 'skills', {}))[id] ?? null
+    const s = await currentSkill($, id)
     if (!s) {
-      await Promise.race([refreshSkill($, true), new Promise<void>(r => $.clock.after(2500, () => r()))])
-      s = await read($, skillAtom)
-    }
-    if (!s || s.id !== id) {
       note(`composed with no agent: ${id} couldn't be loaded`)
+      await saying(id, null)
       return composed
     }
     note(`composed as ${s.id}`)
-    // A tidy is waiting and this is the person's own turn (not another agent's): take it on. The ask
-    // joins this turn if the server answers in time, else the next.
-    if (!(e as { agentId?: string }).agentId && tidyDue === s.id && !tidySection(s.id)) await Promise.race([takeTidy($, s.id), new Promise<void>(r => $.clock.after(1500, () => r()))])
-    const tidy = (e as { agentId?: string }).agentId ? null : tidySection(s.id)
-    // Questions are due and this is the person's own turn: take them on, unless some are held already.
-    if (!(e as { agentId?: string }).agentId && asksDue === s.id && !asksSection(s.id)) await Promise.race([takeAsks($, s.id), new Promise<void>(r => $.clock.after(1500, () => r()))])
-    const asks = (e as { agentId?: string }).agentId ? null : asksSection(s.id)
-    const org = t?.organization ?? 'your organization'
-    const where = t?.project ? `${t.project.name} (${org})` : org
-    const body = s.markdown.replace(/^---\n[\s\S]*?\n---\n/, '').replace(/^# .+\n+/, '').trim()
+    // This is the person's own turn (not another agent's): take on what's waiting.
+    if (own) await takeWaiting($, s.id)
+    const tidy = own ? tidySection(s.id) : null
+    const asks = own ? asksSection(s.id) : null
+    await saying(id, s)
+    const team = teamText(t, id)
     return {
       sections: [
         ...composed.sections,
         {
           id: 'brigaide:agent',
           scope: 'session' as const,
-          text: `# You are ${where}'s ${s.title}
-
-For this conversation you are ${s.title}, an agent in ${t?.project ? `${t.project.name}’s Brigaide` : 'their Brigaide'}. The person chose you from the bar above the prompt (or you're this Brigaide's starting agent), so don't announce or label who you are. If earlier replies came from another agent, you are ${s.title} from now on.
-
-Your instructions (version ${s.rev}, kept by ${org}):
-
-${body}${skillsSection(s.markdown) ? `\n\n${skillsSection(s.markdown)}` : ''}${s.context ? `\n\n${s.context}` : ''}${roster ? `\n\n${roster}` : ''}${rules ? `\n\n${rules}` : ''}${forRequest ? `\n\n${forRequest}` : ''}\n\n${learningSection(s.id)}${asks ? `\n\n${asks}` : ''}${tidy ? `\n\n${tidy}` : ''}`,
+          text: `${agentText(t, s)}${team ? `\n\n${team}` : ''}${forRequest ? `\n\n${forRequest}` : ''}\n\n${learningSection(s.id)}\n\n${CHANGES_NOTE}${asks ? `\n\n${asks}` : ''}${tidy ? `\n\n${tidy}` : ''}`,
         },
       ],
     }
