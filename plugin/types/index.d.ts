@@ -10,6 +10,8 @@ export type TeamAgent = {
   starred: boolean
   uses: number
   can_edit: boolean
+  /** Changes whenever its instructions do, for this person; older servers leave it out. */
+  etag?: string
   /** The one AI app it works in ("claude" or "chatgpt"); left out when it runs in any (docs/runs-in.md). */
   runs_in?: 'claude' | 'chatgpt'
   /** For a ChatGPT agent: the model it asks Codex for when it weighs in here; left out for Codex's default. */

@@ -337,7 +337,7 @@ async function chooseServer($: EngineInterface) {
   SERVER = next
   serverIsLocal = onLocal()
 }
-const VERSION = '0.17.0'
+const VERSION = '0.17.1'
 
 // Claude's account copy of the plugin (Settings → Plugins → Add marketplace) doesn't update by itself
 // unless the person turned on "Sync automatically". When the server says a newer one is published, the
@@ -411,6 +411,37 @@ async function askInChat($: EngineInterface, said: string, how: string) {
 // and for someone whose sign-in ended: the bar can’t tell them apart.
 const SIGN_IN = 'To sign in to Brigaide, type /mcp, choose “Brigaide”, then Authenticate.'
 let reconnects = 0
+
+// ---- How often an open chat asks Brigaide --------------------------------------------------------
+// Someone may keep dozens of chats open, so one nobody is using asks for almost nothing: every 20
+// seconds while the person is using the chat, every 5 minutes once they've left it, and at once when
+// they come back (a message, the chat's screen opening) or another chat here sees a change. And a
+// check is one request: an agent's instructions are fetched again only when the server says they
+// changed. (2026-12-28: every check used to fetch every agent, about 45 requests a minute for each
+// open chat, and ten chats filled production; docs/hosting.md.)
+const ACTIVE_MS = 10 * 60_000
+const IDLE_CHECK_MS = 5 * 60_000
+const DOWN_CHECK_MS = 60_000 // idle and Brigaide not answering
+const FRESH_MS = 20_000
+const RECHECK_MS = 30 * 60_000 // in a chat in use: what the server decides per fetch (what an agent lacks)
+let usedAt = 0 // engine clock: the person last used this chat
+let askedAt = 0 // engine clock: Brigaide was last asked for the team
+let etags = new Map<string, string>() // the latest team's etag for each agent; empty from an older server
+const inUse = (now: number) => now - usedAt < ACTIVE_MS
+async function used($: EngineInterface) {
+  try {
+    usedAt = await $.clock.now()
+  } catch {}
+}
+/** Whether the 20-second timer asks this time. */
+async function checkDue($: EngineInterface, st: Status): Promise<boolean> {
+  const now = await $.clock.now()
+  if (!askedAt || inUse(now)) return true
+  if (st === 'needs-connect' && !link) return true // nobody signed in: looks on this computer only, so a sign-in shows soon
+  if (now - askedAt >= (st === 'connected' ? IDLE_CHECK_MS : DOWN_CHECK_MS)) return true
+  // A chat in use on this computer saw the agents change: look now rather than minutes later.
+  return st === 'connected' && (await storeGet<number>($, 'teamChanged', 0)) > askedAt
+}
 let startedAt = 0 // engine clock, for the connecting grace period
 let settleUntil = 0 // engine clock: until then a failed check is "still loading", not "not connected"
 let movedSettleUntil = 0 // the same after a folder move, even for a chat that was connected
@@ -1065,6 +1096,7 @@ async function submitFeedback($: EngineInterface, value: string) {
 
 // Open one of our pages in the person's browser; if that can't run here, say where it is.
 async function opens($: EngineInterface, url: string): Promise<boolean> {
+  await used($) // often to change something there: the bar keeps up with it
   try {
     return (await $.process.run(['open', url], { timeoutMs: 3000 })).exitCode === 0
   } catch {
@@ -1387,9 +1419,57 @@ const lacking = new Map<string, Lack>()
 // The same words as the server's RELAY_NOTE, for the conversation's own agent.
 const RELAY_NOTE = 'When an agent weighing in ends its part with a line starting “Lacked:”, don’t show that line. (Never ask an agent to write one, or mention it in what you hand over: it adds the line itself when it applies.) Instead end your reply with the sentence it gives between [[ and ]] after “Say to the person:”, word for word and without the brackets (if it gives none: “Your <Agent> used <what it used> because it doesn’t have <what it lacked> yet. <One short question>”). That is this reply’s one question: your own waits for a later reply. When the person answers, save it for that agent with the agent id and need the line named (lesson_record with need for a sentence; skill_save with need for pasted material).'
 
+// When this chat last fetched each agent, and which version (its etag, and the model it asks for).
+const fetched = new Map<string, { version: string; at: number }>()
+// This chat's own copy of each agent. The saved ones are shared by every chat on this computer: another
+// may write an older copy back, or push these out, and what was fetched here is still the latest here.
+const held = new Map<string, Skill>()
+const SKILLS_KEPT = 60
+/** Save these agents beside whatever other chats have saved meanwhile. */
+async function keepSkills($: EngineInterface, list: Skill[]) {
+  if (!list.length) return
+  const skills = await storeGet<Record<string, Skill>>($, 'skills', {})
+  for (const s of list) {
+    delete skills[s.id]
+    skills[s.id] = s
+  }
+  await storeSet($, 'skills', trim(skills, SKILLS_KEPT))
+}
+const fetching = new Set<string>()
+const failedAt = new Map<string, number>() // couldn't be fetched: not asked for again for a minute, so a struggling server isn't asked harder
+const versionOf = (a: TeamAgent) => `${a.etag}|${a.model ?? ''}`
+/** Whether an agent has to be fetched: `have` is the etag of the copy already here, if any. */
+function mustFetch(a: TeamAgent, have: string | undefined, now: number): boolean {
+  if (fetching.has(a.id)) return false // a slow answer is still on its way: asking again only adds to the queue
+  if (now - (failedAt.get(a.id) ?? -Infinity) < DOWN_CHECK_MS) return false
+  const last = fetched.get(a.id)
+  if (!have) return true
+  if (a.etag && (last ? last.version !== versionOf(a) : have !== a.etag)) return true
+  const since = now - (last?.at ?? -Infinity)
+  // An older server doesn't say what changed: look every few minutes. Else what it lacks is still
+  // decided at each fetch, so a chat in use looks again now and then.
+  return a.etag ? begun && inUse(now) && since >= RECHECK_MS : since >= IDLE_CHECK_MS
+}
+/** Fetch one agent, remembering what was fetched; null when it couldn't be, so the next check tries again. */
+async function fetchAgent<T>($: EngineInterface, a: TeamAgent, now: number): Promise<T | null> {
+  fetching.add(a.id)
+  try {
+    const got = parse<T & { markdown?: string }>(await callTool($, 'agent_get', { agent: a.id, format: 'json', runs_in_aware: true }))
+    if (got?.markdown) fetched.set(a.id, { version: versionOf(a), at: now })
+    failedAt.delete(a.id)
+    return got ?? null
+  } catch (e) {
+    failedAt.set(a.id, now)
+    throw e
+  } finally {
+    fetching.delete(a.id)
+  }
+}
+
 async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: boolean } = {}) {
   const skills = await storeGet<Record<string, Skill>>($, 'skills', {})
-  let changed = false
+  const fresher: Skill[] = []
+  const now = await $.clock.now()
   if (isPaused(t)) return // paused: no sub-agents, and nothing fetched for them
   // (Not on the cached pass at a session's start: that one must never wait on a process.)
   if (opts.fetch !== false && t.agents.some(a => elsewhere(a))) await checkCodex($)
@@ -1399,19 +1479,20 @@ async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: bo
       await registerAway($, t, a, opts)
       continue
     }
-    let s = skills[a.id]
-    if (opts.fetch !== false) try {
+    const saved = skills[a.id]
+    let s = saved && saved.etag === a.etag ? saved : (held.get(a.id) ?? saved)
+    if (opts.fetch !== false && mustFetch(a, s?.etag, now)) try {
       // (Whether a tidy is waiting isn't part of the skill: it's never cached.)
-      const { tidy_due: _waiting, runs_in: _runs, asks_due: _asks, lacks: lack, ...fresh } = parse<Skill & { tidy_due?: boolean; runs_in?: string; asks_due?: boolean; lacks?: Lack }>(await callTool($, 'agent_get', { agent: a.id, format: 'json', runs_in_aware: true })) ?? ({} as Skill)
+      const { tidy_due: _waiting, runs_in: _runs, asks_due: _asks, lacks: lack, ...fresh } = (await fetchAgent<Skill & { tidy_due?: boolean; runs_in?: string; asks_due?: boolean; lacks?: Lack }>($, a, now)) ?? ({} as Skill)
       if (fresh?.markdown) {
         // What it would say it lacks is never cached: it is due or not as of this fetch.
         if (lack?.need && lack.line) lacking.set(a.id, lack)
         else lacking.delete(a.id)
-        if (s?.etag !== fresh.etag) changed = true
+        if (saved?.etag !== fresh.etag) fresher.push(fresh)
         s = fresh
-        skills[a.id] = fresh
       }
     } catch {}
+    if (s && opts.fetch !== false) held.set(a.id, s)
     if (s) for (const n of [...skillsNamedIn(s.markdown).declared, ...skillsNamedIn(s.markdown).mentioned]) namedByAgents.add(n)
     const rule = t.handoffs?.find(h => h.to === a.id)
     // What a registration depends on besides the skill: whether this agent reads the work for
@@ -1438,7 +1519,7 @@ async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: bo
       note(`couldn't register ${a.id} as an agent: ${(e as Error).message.slice(0, 80)}`)
     }
   }
-  if (changed) await storeSet($, 'skills', trim(skills, 60))
+  await keepSkills($, fresher)
   if (t.agents.length) note(`other agents ready: ${[...registered.keys()].length}${opts.fetch === false ? ' (from cache)' : ''}`)
 }
 
@@ -1446,8 +1527,9 @@ async function registerTeammates($: EngineInterface, t: Team, opts: { fetch?: bo
 // but the band answers the call itself through Codex. Its instructions are kept in memory only,
 // and never go into the type's own prompt, which says only where it runs.
 async function registerAway($: EngineInterface, t: Team, a: TeamAgent, opts: { fetch?: boolean }) {
-  if (opts.fetch !== false) try {
-    const { tidy_due: _w, runs_in: _r, model, ...fresh } = parse<Skill & { tidy_due?: boolean; runs_in?: string; model?: string }>(await callTool($, 'agent_get', { agent: a.id, format: 'json', runs_in_aware: true })) ?? ({} as Skill)
+  const now = await $.clock.now()
+  if (opts.fetch !== false && mustFetch(a, awaySkills.get(a.id)?.etag, now)) try {
+    const { tidy_due: _w, runs_in: _r, model, ...fresh } = (await fetchAgent<Skill & { tidy_due?: boolean; runs_in?: string; model?: string }>($, a, now)) ?? ({} as Skill)
     if (fresh?.markdown) {
       awaySkills.set(a.id, fresh)
       if (model) awayModels.set(a.id, model)
@@ -1562,7 +1644,7 @@ When another agent changed or confirmed something for this reply, end the reply 
 // server's order and use counts move whenever any chat uses an agent, but the menu is A–Z, the quick
 // switches keep this chat's order, and the counts are never drawn.
 let rankedIds: string[] = []
-const shown = (t: Team) => JSON.stringify({ ...t, agents: [...t.agents].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(({ uses: _uses, ...a }) => a) })
+const shown = (t: Team) => JSON.stringify({ ...t, agents: [...t.agents].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(({ uses: _uses, etag: _etag, ...a }) => a) })
 
 // Ask the engine to draw the band again. Writing an atom redraws whatever read it while drawing,
 // but a band that drew nothing (handing the row back to the engine) isn't redrawn that way in
@@ -2112,7 +2194,8 @@ function asksAnswered(raw: string) {
   note(`answered: ${r.asks_answered.join(', ')}`)
 }
 
-async function refreshSkill($: EngineInterface, force = false) {
+let skillAskedFor = '' // the version last asked for, so one that never matches isn't asked for on every check
+async function refreshSkill($: EngineInterface, force = false, idle = false) {
   const team = await read($, teamAtom)
   const id = activeId(team, await read($, choiceAtom))
   // (Paused: nobody to work as, and no agent_get.)
@@ -2126,7 +2209,15 @@ async function refreshSkill($: EngineInterface, force = false) {
     const cached = (await storeGet<Record<string, Skill>>($, 'skills', {}))[id]
     if (cached) await update($, skillAtom, () => cached)
   }
-  if (!force && have?.id === id && Date.now() - skillFetchedAt < 60_000) return
+  // Changed since (a lesson, an edit on the website): fetched now, once for each version.
+  const latest = etags.get(id)
+  const changed = have?.id === id && !!latest && latest !== have.etag && skillAskedFor !== latest
+  if (!force && !changed && have?.id === id) {
+    if ((await $.clock.now()) - skillFetchedAt < 60_000) return
+    // An idle chat's check: the copy here is the latest, and the next message looks again.
+    if (idle && latest && latest === have.etag) return
+  }
+  if (latest) skillAskedFor = latest
   try {
     const got = parse<Skill & { tidy_due?: boolean; asks_due?: boolean; runs_in?: string }>(await callTool($, 'agent_get', { agent: id, format: 'json', runs_in_aware: true }))
     if (!got?.markdown) return
@@ -2142,14 +2233,11 @@ async function refreshSkill($: EngineInterface, force = false) {
     const { tidy_due: due, asks_due: asking, runs_in: _runs, ...s } = got
     tidyDue = due ? id : tidyDue === id ? null : tidyDue
     asksDue = asking ? id : asksDue === id ? null : asksDue
-    skillFetchedAt = Date.now()
+    skillFetchedAt = await $.clock.now()
     note(`skill ${s.id} version ${s.rev}`)
     const now = await read($, skillAtom)
     if (now?.etag !== s.etag || now?.id !== s.id || now?.context !== s.context) await update($, skillAtom, () => s)
-    const skills = await storeGet<Record<string, Skill>>($, 'skills', {})
-    delete skills[id]
-    skills[id] = s
-    await storeSet($, 'skills', trim(skills, 40))
+    await keepSkills($, [s])
   } catch (e) {
     const msg = (e as Error).message
     if (!/not available in this mode/.test(msg)) note(`couldn't fetch ${id}: ${msg.slice(0, 80)}`)
@@ -2249,6 +2337,8 @@ async function refreshOnce($: EngineInterface, why: string) {
     const folder = await describeFolder($, root)
     await scanSkills($, root)
     const asOf = defaultsChanged
+    askedAt = await $.clock.now()
+    const wasInUse = inUse(askedAt)
     const t = parse<Team>(await callTool($, 'team_list', { folder, ...(place ? { project: place } : {}), skills: skillsToReport(await read($, teamAtom)), runs_in_aware: true }))
     if (!t?.agents) throw new Error('the connector sent an unexpected answer')
     // Paused: there are no agents here, whatever else the answer carries.
@@ -2287,6 +2377,8 @@ async function refreshOnce($: EngineInterface, why: string) {
     serverIsLocal = (t as { environment?: string }).environment === 'local'
     // The same answer as last time (most of the 20-second checks): draw nothing new. A redraw rebuilds
     // the agent menu, and the app closes it under the person while they're reading it.
+    const had = etags
+    etags = new Map(t.agents.flatMap(a => (a.etag ? [[a.id, a.etag] as const] : [])))
     rankedIds = t.agents.map(a => a.id) // the server's latest order, for a new chat's quick switches
     const same = before && (await read($, statusAtom)) === 'connected' && shown(before) === shown(t)
     if (!same) {
@@ -2295,6 +2387,9 @@ async function refreshOnce($: EngineInterface, why: string) {
       if (redeemed) await update($, connectingAtom, () => null) // just signed in: the waiting line goes as the agents come
       redraw($)
     }
+    // Tell this computer's idle chats, which look only every few minutes by themselves. Only from a
+    // chat in use, so the chats it wakes never wake each other.
+    if (before && wasInUse && (!same || (had.size && [...etags].some(([id, e]) => had.get(id) !== e)))) await storeSet($, 'teamChanged', await $.clock.now())
     signInNeeded = false
     void flushFeedback($)
     buildWaiting($, t)
@@ -2306,7 +2401,7 @@ async function refreshOnce($: EngineInterface, why: string) {
       latest[place ? placeCacheKey(place) : root] = { team: t, at: Date.now() }
       await storeSet($, foldersKey(), trim(latest, 100))
     }
-    await refreshSkill($)
+    await refreshSkill($, false, !wasInUse)
     void registerTeammates($, t)
     if (link) await handTools($)
   } catch (e) {
@@ -2508,7 +2603,7 @@ function startClocks($: EngineInterface, why: string) {
     return
   }
   clocksStarted = true
-  void refresh($, why)
+  void used($).then(() => refresh($, why))
   // The loading line, if nothing is saved for this folder, once its short wait is over.
   $.clock.after(LOADING_DELAY_MS + 50, () => redraw($))
   // The connector may still be starting: try again soon, then settle into a slower pace.
@@ -2519,15 +2614,15 @@ function startClocks($: EngineInterface, why: string) {
       })()
     })
   }
-  // Every 20 seconds, so an agent added on the website shows up in open chats soon (team_list is
-  // a few milliseconds); a failed connector is re-dialed at most every few minutes.
+  // Every 20 seconds in a chat in use, so an agent added on the website shows up soon; a chat nobody
+  // is using asks every few minutes (checkDue). A failed connector is re-dialed at most every few minutes.
   $.clock.every(20_000, () => {
     void (async () => {
       const st = await read($, statusAtom)
       // Failed or never connected after the grace period: re-dial quietly, at most every few minutes.
       const due = (await $.clock.now()) - lastReconnect > 4 * 60_000 && reconnects < 20
       if ((st === 'error' || st === 'not-connected') && due) await reconnect($, true)
-      else await refresh($, 'minute')
+      else if (await checkDue($, st)) await refresh($, 'minute')
     })()
   })
   // Waiting on a sign-in: notice it at once, whether from /mcp here or from another chat's bar.
@@ -2616,6 +2711,13 @@ export const register: Register = on => {
     startedAtMs = Date.now()
     trace.length = 0
     begun = false
+    usedAt = startedAt
+    askedAt = 0
+    etags = new Map()
+    fetched.clear()
+    held.clear()
+    failedAt.clear()
+    skillAskedFor = ''
     quickOrder.length = 0
     dismissedAt.clear()
     updateShown = 'offer'
@@ -2693,6 +2795,7 @@ export const register: Register = on => {
   on('session.attach', async ($, e, next) => {
     surface = e.surface ?? surface
     note(`${e.surface} attached`)
+    await used($)
     if (!(await startedLate($, 'attach')) && !starting) void refresh($, 'attach')
     $.ui.invalidate('ui.render')
     return next(e)
@@ -3000,6 +3103,7 @@ export const register: Register = on => {
     const byPerson = !NOT_A_PERSON.has(String(e.origin?.kind ?? ''))
     fromPerson = byPerson
     if (!byPerson) note(`a turn nobody typed (${e.origin?.kind}): not checked against the hand-offs`)
+    if (byPerson) await used($)
     if (e.text && byPerson) {
       turn.prompts.push(e.text)
       lastRequest = e.text
@@ -3012,7 +3116,9 @@ export const register: Register = on => {
         await Promise.race([refresh($, 'message'), new Promise<void>(r => $.clock.after(2500, () => r()))])
       } else {
         // Never hold the person's message on a network call: compose re-fetches with its own cap.
-        await Promise.race([refreshSkill($), new Promise<void>(r => $.clock.after(1500, () => r()))])
+        // Back in a chat that had gone quiet: its agents may be minutes old, so catch up with them too.
+        const stale = (await $.clock.now()) - askedAt > FRESH_MS
+        await Promise.race([Promise.all([refreshSkill($), stale ? refresh($, 'message') : null]), new Promise<void>(r => $.clock.after(1500, () => r()))])
       }
       const id = activeId(await read($, teamAtom), await read($, choiceAtom))
       if (id) void recordUse($, id)
